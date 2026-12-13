@@ -44,6 +44,8 @@
 
 - Use registered CLI commands in selector-recovery guidance while preserving MCP tool names, provider context, and explicitly excluded values. [#14162](https://github.com/morluto/rea/issues/14162).
 
+- Report partial NuGet and VSIX coverage when package manifest metadata could not be decoded. [#17544](https://github.com/morluto/rea/pull/17544). Thanks @ThreadCrash.
+
 - Preserve the artifact type and classifier selected by Gradle dependencies, including multiple classifiers of the same module. [#19054](https://github.com/morluto/rea/pull/19054). Thanks @Lew1sWong and @rekcilyssup.
 
 - Honor the selected CLI output stream for terminal presentation, including agent-only results and formatted errors.
