@@ -206,6 +206,33 @@ class FakeApi:
 
 
 class HopperBridgeTest(unittest.TestCase):
+    def test_segment_refusal_preserves_the_address_and_reported_bounds(self):
+        bridge = load_bridge()
+        low = FakeSegment(0x1000, 0x100, {})
+        high = FakeSegment(0x3000, 0x100, {})
+        document = FakeDocument([high, low])
+        self.assertIs(bridge["_segment"](document, 0x1000), low)
+        for fixture, address, message in (
+            (
+                document,
+                0x2000,
+                "Address 0x2000 is outside every segment. "
+                "Overall segment bounds are [0x1000, 0x3100). "
+                "Choose a mapped Hopper analysis address.",
+            ),
+            (
+                FakeDocument([]),
+                0x4000,
+                "Address 0x4000 is outside every segment. Hopper reports no mapped segments.",
+            ),
+        ):
+            with self.subTest(address=address):
+                with self.assertRaises(bridge["InvalidRequestError"]) as error:
+                    bridge["_segment"](fixture, address)
+                diagnostic = bridge["_safe_diagnostic"](error.exception)
+                self.assertEqual(diagnostic["type"], "invalid_request")
+                self.assertEqual(diagnostic["message"], message)
+
     def test_analyze_function_looks_up_outgoing_names_directly_and_reuses_addresses(self):
         bridge = load_bridge()
         names = {
@@ -443,35 +470,6 @@ class HopperBridgeTest(unittest.TestCase):
             [row["address"] for row in bridge["_search_results"](doc, "procedure", {"pattern": "renamed_target", "mode": "literal", "case_sensitive": False})],
             ["0x1000"],
         )
-
-
-    def test_out_of_segment_address_reports_segment_range(self):
-        bridge = load_bridge()
-        seg1 = FakeSegment(0x140001000, 0x10000, {})
-        seg2 = FakeSegment(0x1400020000, 0x20000, {})
-        doc = FakeDocument([seg1, seg2])
-
-        with self.assertRaises(bridge["InvalidRequestError"]) as caught:
-            bridge["_segment"](doc, 0xB000)
-        error = caught.exception
-        self.assertIn("Address 0xb000 is outside every segment", str(error))
-        self.assertIn("segments span", str(error))
-        self.assertIn("inspect_pe_imports", str(error))
-
-    def test_rejected_address_below_segments_reports_plain_message(self):
-        bridge = load_bridge()
-        image = FakeSegment(0x140001000, 0x10000, {})
-        doc = FakeDocument([image])
-
-        # Above the image base no segment contains it.
-        with self.assertRaises(bridge["InvalidRequestError"]) as caught:
-            bridge["_segment"](doc, 0x200000000)
-        error = caught.exception
-        self.assertIn("Address 0x200000000 is outside every segment", str(error))
-        self.assertIn("segments span", str(error))
-
-        # An address a segment contains resolves without an error.
-        self.assertIs(bridge["_segment"](doc, 0x14000B000), image)
 
 
 if __name__ == "__main__":
