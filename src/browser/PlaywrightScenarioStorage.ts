@@ -1,4 +1,7 @@
-import { AnalysisCleanupLease } from "../resources/index.js";
+import {
+  AnalysisCleanupLease,
+  ArtifactResourceScope,
+} from "../resources/index.js";
 import { randomUUID } from "node:crypto";
 
 import { z } from "zod";
@@ -12,10 +15,11 @@ import type { BrowserContext, Page } from "playwright-core";
 import type { BrowserScenario } from "../domain/browserScenario.js";
 import { BrowserObservationError } from "../domain/browserObservationError.js";
 import type { BrowserScenarioSecrets } from "./BrowserScenarioSecrets.js";
+import { isCdpSessionGoneRejection } from "./CdpCommandRejection.js";
+import { CdpConnection, type CdpReceivedEvent } from "./CdpConnection.js";
 import { withPlaywrightExecutionBoundary } from "./PlaywrightExecutionBoundary.js";
 import {
   admitCdpReply,
-  CdpMalformedReply,
   type CdpCommand,
   type CdpCommandParams,
   type CdpCommandResult,
@@ -129,16 +133,92 @@ type PendingReply = {
   readonly resolve: (value: unknown) => void;
   readonly reject: (error: Error) => void;
 };
+export interface StorageBrowserConnection {
+  send<M extends CdpCommand>(
+    method: M,
+    params?: CdpCommandParams<M>,
+    sessionId?: string,
+    signal?: AbortSignal,
+  ): Promise<CdpCommandResult<M>>;
+  onEvent(listener: (event: CdpReceivedEvent) => void): () => void;
+  onDisconnect(listener: (error: BrowserObservationError) => void): () => void;
+  onProtocolFailure(
+    listener: (error: BrowserObservationError) => void,
+  ): () => void;
+  beginCleanupGrace(timeoutMs: number): void;
+  close(): Promise<void>;
+}
+type BrowserCdpConnector = (
+  endpoint: string,
+  commandTimeoutMs: number,
+  signal: AbortSignal | undefined,
+  onConnected: (connection: StorageBrowserConnection) => void,
+) => Promise<StorageBrowserConnection>;
 type StorageInstallationOptions = {
   readonly signal?: AbortSignal;
   readonly retainCleanup?: (lease: AnalysisCleanupLease) => void;
+  readonly connectBrowserCdp?: BrowserCdpConnector;
 };
-type StoragePage = { readonly context: BrowserContext; readonly page: Page };
+type StoragePage = {
+  readonly context: BrowserContext;
+  readonly page: Page;
+  readonly storageCdpEndpoint?: string | undefined;
+};
+type StorageTransport =
+  | { readonly kind: "page"; readonly cdp: PlaywrightCdpSession }
+  | { readonly kind: "browser"; readonly connection: StorageBrowserConnection };
 export type PlaywrightScenarioStorageCleanup = {
   readonly loadingStopped: boolean;
 };
 
+const defaultConnectBrowserCdp: BrowserCdpConnector = (
+  endpoint,
+  commandTimeoutMs,
+  signal,
+  onConnected,
+) =>
+  CdpConnection.connect(
+    endpoint,
+    "capture_browser_scenario",
+    signal,
+    { commandTimeoutMs, handshakeTimeoutMs: commandTimeoutMs },
+    onConnected,
+  );
+
 /** Owns pre-script storage seeding and its CDP instrumentation for one scenario. */
+type StorageFailureContext = Readonly<
+  Record<string, string | number | boolean | null>
+>;
+
+/** Add only protocol identities, preserving typed rejection and deadline ownership. */
+const withStorageFailureContext = (
+  cause: unknown,
+  context: StorageFailureContext,
+): BrowserObservationError => {
+  const primary = cause instanceof AggregateError ? cause.cause : cause;
+  const previous =
+    primary instanceof BrowserObservationError
+      ? primary.diagnostics?.browser_storage
+      : undefined;
+  const inherited =
+    typeof previous === "object" &&
+    previous !== null &&
+    !Array.isArray(previous)
+      ? previous
+      : {};
+  const failure =
+    cause instanceof BrowserObservationError
+      ? cause
+      : new BrowserObservationError(
+          "capture_browser_scenario",
+          "protocol_error",
+          { cause },
+        );
+  return failure.retainDiagnostics({
+    browser_storage: { ...inherited, ...context },
+  });
+};
+
 export class PlaywrightScenarioStorage {
   readonly #seeds = new Map<string, StorageSeed>();
   readonly #initializedLocal = new Set<string>();
@@ -147,12 +227,20 @@ export class PlaywrightScenarioStorage {
   readonly #replies = new Map<number, PendingReply>();
   readonly #sourceUrl = `rea-storage-${randomUUID()}`;
   readonly #unsubscribers: (() => void)[] = [];
+  readonly #interceptedPopupTargetIds = new Set<string>();
+  readonly #discoveredPopups = new WeakSet<Page>();
   #sequence = 0;
   #generation = 0;
   #closed = false;
   #cleanupCompleted = false;
   #loadingStopped = false;
   #popupSeedCoverageUnknown = false;
+  readonly #discoveredPopupTargetIds = new Set<string>();
+  readonly #popupIdentityProbes = new Set<Promise<void>>();
+  readonly #popupIdentityResources = new ArtifactResourceScope();
+  #rootSessionId: string | undefined;
+  #rootTargetId: string | undefined;
+  #rootBrowserContextId: string | undefined;
   #failure: BrowserObservationError | undefined;
   #closePromise: Promise<PlaywrightScenarioStorageCleanup> | undefined;
   #detachPromise: Promise<void> | undefined;
@@ -161,7 +249,7 @@ export class PlaywrightScenarioStorage {
   #removeListeners: () => void = () => undefined;
 
   private constructor(
-    private readonly cdp: PlaywrightCdpSession,
+    private readonly transport: StorageTransport,
     private readonly signal: AbortSignal | undefined,
     private readonly commandTimeoutMs: number,
     private readonly ownsContext: boolean,
@@ -182,6 +270,74 @@ export class PlaywrightScenarioStorage {
       return undefined;
 
     const commandTimeoutMs = scenarioCommandTimeoutMs(scenario);
+    if (scenario.browser.mode === "launch") {
+      const endpoint = storagePage.storageCdpEndpoint;
+      if (endpoint === undefined)
+        throw new BrowserObservationError(
+          "capture_browser_scenario",
+          "protocol_error",
+          {
+            detail:
+              "Launch-mode storage seeding requires a browser CDP endpoint.",
+          },
+        );
+      let connected: StorageBrowserConnection | undefined;
+      let connectionSettled = false;
+      const connect = options.connectBrowserCdp ?? defaultConnectBrowserCdp;
+      const connecting = connect(endpoint, commandTimeoutMs, signal, (conn) => {
+        connected = conn;
+      });
+      void connecting.then(
+        () => {
+          connectionSettled = true;
+        },
+        () => {
+          connectionSettled = true;
+        },
+      );
+      let connection: StorageBrowserConnection;
+      try {
+        connection = await withPlaywrightExecutionBoundary(
+          () => connecting,
+          undefined,
+          signal,
+        );
+      } catch (cause: unknown) {
+        if (connected !== undefined || !connectionSettled) {
+          let closed = false;
+          const lateCleanup = async (): Promise<void> => {
+            if (closed) return;
+            const instance =
+              connected ?? (await connecting.catch(() => undefined));
+            if (instance !== undefined) {
+              instance.beginCleanupGrace(STORAGE_CLEANUP_TIMEOUT_MS);
+              await instance.close();
+            }
+            closed = true;
+          };
+          const cleanup = new AnalysisCleanupLease(lateCleanup, [
+            "browser_storage_transport",
+          ]);
+          retainCleanup?.(cleanup);
+          const releasing = withPlaywrightExecutionBoundary(
+            () => cleanup.release(),
+            STORAGE_CLEANUP_TIMEOUT_MS,
+          ).catch(() => undefined);
+          if (connectionSettled && signal?.aborted !== true) await releasing;
+        }
+        throw cause;
+      }
+      const owner = new PlaywrightScenarioStorage(
+        { kind: "browser", connection },
+        signal,
+        commandTimeoutMs,
+        true,
+      );
+      owner.addSeeds(scenario.storage.local_storage, "local", secrets);
+      owner.addSeeds(scenario.storage.session_storage, "session", secrets);
+      return owner;
+    }
+
     const connection = newPlaywrightCdpSession(
       context,
       page,
@@ -237,10 +393,10 @@ export class PlaywrightScenarioStorage {
       throw cause;
     }
     const owner = new PlaywrightScenarioStorage(
-      cdp,
+      { kind: "page", cdp },
       signal,
       commandTimeoutMs,
-      scenario.browser.mode === "launch",
+      false,
     );
     owner.addSeeds(scenario.storage.local_storage, "local", secrets);
     owner.addSeeds(scenario.storage.session_storage, "session", secrets);
@@ -248,7 +404,10 @@ export class PlaywrightScenarioStorage {
   }
 
   async initialize(page: Page, context: BrowserContext): Promise<void> {
-    const initialization = this.initializeRoot(page, context);
+    const initialization =
+      this.transport.kind === "browser"
+        ? this.initializeBrowser(page, context, this.transport.connection)
+        : this.initializeRoot(page, context, this.transport.cdp);
     this.#rootInitialization = initialization;
     await withPlaywrightExecutionBoundary(
       () => initialization,
@@ -257,23 +416,60 @@ export class PlaywrightScenarioStorage {
     );
   }
 
+  private async initializeBrowser(
+    page: Page,
+    context: BrowserContext,
+    connection: StorageBrowserConnection,
+  ): Promise<void> {
+    this.listen(page, context);
+    await withScenarioCommandDeadline(
+      () =>
+        connection.send("Target.setAutoAttach", {
+          autoAttach: true,
+          waitForDebuggerOnStart: true,
+          flatten: true,
+          filter: [{ type: "page", exclude: false }, { exclude: true }],
+        }),
+      this.commandTimeoutMs,
+      "command",
+      "Target.setAutoAttach",
+    );
+    if (this.#closed) return;
+    if (this.#rootSessionId === undefined)
+      throw new BrowserObservationError(
+        "capture_browser_scenario",
+        "protocol_error",
+        {
+          detail:
+            "Browser storage instrumentation did not attach to the launched page target.",
+        },
+      );
+    await Promise.all(
+      [...this.#targets.values()].map((target) => target.ready),
+    );
+    if (this.#failure !== undefined) throw this.#failure;
+  }
+
   private async initializeRoot(
     page: Page,
     context: BrowserContext,
+    cdp: PlaywrightCdpSession,
   ): Promise<void> {
     const rootInfo = await withScenarioCommandDeadline(
-      () => this.cdp.send("Target.getTargetInfo"),
+      () => cdp.send("Target.getTargetInfo"),
       this.commandTimeoutMs,
       "command",
       "Target.getTargetInfo",
     );
     if (this.#closed) return;
+    this.#rootSessionId = "";
+    this.#rootTargetId = rootInfo.targetInfo.targetId;
     const root = this.createTarget(
       undefined,
       rootInfo.targetInfo.targetId,
       (method, params, timeoutMs = this.commandTimeoutMs) =>
         withScenarioCommandDeadline(
-          () => this.cdp.send(method, params),
+          () => cdp.send(method, params),
           timeoutMs,
           "command",
           method,
@@ -305,36 +501,153 @@ export class PlaywrightScenarioStorage {
 
   private listen(page: Page, context: BrowserContext): void {
     const browser = context.browser();
-    const detached = (): void => this.targetDetached("");
-    page.on("close", detached);
+    const detached = (): void => {
+      if (this.transport.kind === "browser") {
+        this.detachAllTargets();
+      } else {
+        this.targetDetached("");
+      }
+    };
+    const pageClosed = (): void => {
+      if (this.#rootSessionId !== undefined)
+        this.targetDetached(this.#rootSessionId);
+    };
+    page.on("close", pageClosed);
     context.on("close", detached);
     browser?.on("disconnected", detached);
-    // Discovery is later than the first popup script. It cannot establish
-    // that root-session instrumentation controlled this top-level context.
+    // In connect mode, discovery is later than the first popup script and
+    // cannot establish that root-session instrumentation controlled it.
+    // In launch mode, browser-level auto-attach intercepts popups before
+    // script execution; discovery cross-checks that none bypassed it.
     const popup = (opened: Page): void => {
-      if (opened !== page) this.#popupSeedCoverageUnknown = true;
+      if (this.#closed || opened === page) return;
+      if (!this.ownsContext) {
+        this.#popupSeedCoverageUnknown = true;
+        return;
+      }
+      if (!this.#discoveredPopups.has(opened)) {
+        this.#discoveredPopups.add(opened);
+        this.identifyPopup(context, opened);
+      }
     };
     if (this.ownsContext) context.on("page", popup);
     else page.on("popup", popup);
     this.#removeListeners = () => {
-      page.off("close", detached);
+      page.off("close", pageClosed);
       context.off("close", detached);
       browser?.off("disconnected", detached);
       if (this.ownsContext) context.off("page", popup);
       else page.off("popup", popup);
     };
+    if (this.transport.kind === "browser") {
+      const connection = this.transport.connection;
+      this.#unsubscribers.push(
+        connection.onEvent(({ sessionId, registered }) => {
+          if (isStorageEvent(registered))
+            this.event(sessionId ?? "", registered);
+        }),
+        connection.onDisconnect((error) => {
+          if (!this.#closed) this.fail(error);
+          this.detachAllTargets();
+        }),
+        connection.onProtocolFailure((error) => {
+          if (!this.#closed) this.fail(error);
+        }),
+      );
+      return;
+    }
+    const cdp = this.transport.cdp;
     for (const method of STORAGE_EVENT_METHODS)
       this.#unsubscribers.push(
-        this.cdp.on(method, (event) => this.event("", event)),
+        cdp.on(method, (event) => this.event("", event)),
       );
   }
 
+  private identifyPopup(context: BrowserContext, page: Page): void {
+    this.#generation += 1;
+    const probe = this.#popupIdentityResources.track(async () => {
+      if (this.#closed) return;
+      const acquisition = newPlaywrightCdpSession(
+        context,
+        page,
+        "capture_browser_scenario",
+      );
+      const lease = new AnalysisCleanupLease(async () => {
+        let session: PlaywrightCdpSession;
+        try {
+          session = await acquisition;
+        } catch {
+          return;
+        }
+        await session.detach();
+      }, ["browser_popup_identity"]);
+      const owner = {
+        kind: "lease" as const,
+        resource: "browser_popup_identity",
+        lease,
+      };
+      this.#popupIdentityResources.retain(owner);
+      try {
+        const session = await withPlaywrightExecutionBoundary(
+          () =>
+            withScenarioCommandDeadline(
+              () => acquisition,
+              this.commandTimeoutMs,
+              "command",
+              "Target.attachToTarget",
+            ),
+          undefined,
+          this.signal,
+        );
+        const { targetInfo } = await withPlaywrightExecutionBoundary(
+          () =>
+            withScenarioCommandDeadline(
+              () => session.send("Target.getTargetInfo"),
+              this.commandTimeoutMs,
+              "command",
+              "Target.getTargetInfo",
+            ),
+          undefined,
+          this.signal,
+        );
+        if (!this.#closed)
+          this.#discoveredPopupTargetIds.add(targetInfo.targetId);
+      } catch {
+        this.#popupSeedCoverageUnknown = true;
+      } finally {
+        await withPlaywrightExecutionBoundary(
+          () => this.#popupIdentityResources.release(owner),
+          STORAGE_CLEANUP_TIMEOUT_MS,
+        ).catch(() => undefined);
+      }
+    });
+    this.#popupIdentityProbes.add(probe);
+    const settled = () => {
+      this.#popupIdentityProbes.delete(probe);
+      this.#generation += 1;
+    };
+    void probe.then(settled, () => {
+      this.#popupSeedCoverageUnknown = true;
+      settled();
+    });
+  }
+
   limitations(): readonly string[] {
-    return this.#popupSeedCoverageUnknown
+    const popupUnknown =
+      this.#popupSeedCoverageUnknown ||
+      (this.ownsContext &&
+        (this.#popupIdentityProbes.size > 0 ||
+          [...this.#discoveredPopupTargetIds].some(
+            (targetId) => !this.#interceptedPopupTargetIds.has(targetId),
+          )));
+    if (!popupUnknown) return [];
+    return this.ownsContext
       ? [
-          "Declared non-cookie storage seeds were controlled for the selected page's instrumented frames; initialization before the first script is unknown for discovered popup top-level contexts.",
+          "Declared non-cookie storage seeds were controlled for browser-intercepted pages and frames; initialization before the first script is unknown for at least one discovered popup top-level context.",
         ]
-      : [];
+      : [
+          "Declared non-cookie storage seeds were controlled for the selected page's instrumented frames; initialization before the first script is unknown for discovered popup top-level contexts in connect mode. Use launch mode when popup pre-script seeding is required.",
+        ];
   }
 
   private createTarget(
@@ -378,6 +691,39 @@ export class PlaywrightScenarioStorage {
     });
   }
 
+  private async initializeFlatTarget(
+    target: StorageTarget,
+    waitingForDebugger: boolean,
+    canAccessOpener: boolean,
+  ): Promise<void> {
+    if (this.#closed) return;
+    // Newly auto-attached targets block renderer replies until
+    // Runtime.runIfWaitingForDebugger, so pipeline setup and resume together.
+    // The private script pause owns seeding, including existing opener contexts.
+    const setup = [
+      target.send("Page.enable"),
+      target.send("Runtime.enable"),
+      target.send("Debugger.enable"),
+      target.send("Page.addScriptToEvaluateOnNewDocument", {
+        worldName: this.#sourceUrl,
+        source: `(() => {\n  debugger;\n})()\n//# sourceURL=${this.#sourceUrl}`,
+        runImmediately: canAccessOpener,
+      }),
+      target.send("Target.setAutoAttach", {
+        autoAttach: true,
+        waitForDebuggerOnStart: true,
+        flatten: true,
+        filter: [{ type: "iframe", exclude: false }, { exclude: true }],
+      }),
+    ];
+    await Promise.all([
+      ...setup,
+      ...(waitingForDebugger
+        ? [target.send("Runtime.runIfWaitingForDebugger")]
+        : []),
+    ]);
+  }
+
   private sendObserved<M extends CdpCommand>(
     target: StorageTarget,
     method: M,
@@ -392,6 +738,27 @@ export class PlaywrightScenarioStorage {
 
   private event(sessionId: string, event: StorageEvent): void {
     if (this.#closed) return;
+    if (this.transport.kind === "browser" && sessionId === "") {
+      try {
+        if (event.method === "Target.attachedToTarget") {
+          this.#generation += 1;
+          this.attachFlatTarget("", {
+            sessionId: required(event.payload.sessionId, event.method),
+            targetId: required(event.payload.targetId, event.method),
+            targetType: required(event.payload.targetType, event.method),
+            waitingForDebugger: event.payload.waitingForDebugger === true,
+            browserContextId: event.payload.browserContextId,
+            canAccessOpener: event.payload.canAccessOpener === true,
+          });
+        } else if (event.method === "Target.detachedFromTarget") {
+          this.#generation += 1;
+          this.targetDetached(required(event.payload.sessionId, event.method));
+        }
+      } catch (cause: unknown) {
+        this.fail(cause);
+      }
+      return;
+    }
     const target = this.#targets.get(sessionId);
     if (target === undefined) return;
     try {
@@ -430,20 +797,36 @@ export class PlaywrightScenarioStorage {
             return;
           this.#generation += 1;
           this.#work = this.#work
-            .then(() => this.seed(target, pause))
+            .then(() => this.seed(target, pause, sessionId))
             .catch((cause: unknown) => {
-              if (sessionId === "" || this.#targets.get(sessionId) === target)
+              const isRoot = sessionId === this.#rootSessionId;
+              if (
+                isRoot ||
+                (this.#targets.get(sessionId) === target &&
+                  !isCdpSessionGoneRejection(cause))
+              )
                 this.fail(cause);
             });
           break;
         }
         case "Target.attachedToTarget":
           this.#generation += 1;
-          this.attach(sessionId, {
-            sessionId: required(event.payload.sessionId, event.method),
-            targetId: required(event.payload.targetId, event.method),
-            targetType: required(event.payload.targetType, event.method),
-          });
+          if (this.transport.kind === "browser") {
+            this.attachFlatTarget(sessionId, {
+              sessionId: required(event.payload.sessionId, event.method),
+              targetId: required(event.payload.targetId, event.method),
+              targetType: required(event.payload.targetType, event.method),
+              waitingForDebugger: event.payload.waitingForDebugger === true,
+              browserContextId: event.payload.browserContextId,
+              canAccessOpener: event.payload.canAccessOpener === true,
+            });
+          } else {
+            this.attach(sessionId, {
+              sessionId: required(event.payload.sessionId, event.method),
+              targetId: required(event.payload.targetId, event.method),
+              targetType: required(event.payload.targetType, event.method),
+            });
+          }
           break;
         case "Target.detachedFromTarget":
           this.#generation += 1;
@@ -480,11 +863,10 @@ export class PlaywrightScenarioStorage {
 
   private fail(cause: unknown): void {
     this.#generation += 1;
-    // A child command deadline is already the caller-facing failure. Storing
-    // it keeps the command name, selected deadline, and recovery advice.
+    // A child command deadline or transport error is already the caller-facing
+    // failure. Storing it keeps the reason, deadline, and recovery advice.
     this.#failure ??=
-      cause instanceof CdpMalformedReply ||
-      (cause instanceof BrowserObservationError && cause.reason === "timeout")
+      cause instanceof BrowserObservationError
         ? cause
         : new BrowserObservationError(
             "capture_browser_scenario",
@@ -496,10 +878,39 @@ export class PlaywrightScenarioStorage {
   private async seedPausedFrame(
     target: StorageTarget,
     frame: PausedCallFrames["callFrames"][number],
+    sessionId: string,
   ): Promise<void> {
     const contextId = target.scripts.get(frame.location.scriptId);
     const context =
       contextId === undefined ? undefined : target.contexts.get(contextId);
+    try {
+      await this.seedContext(target, context, (expression) =>
+        this.sendObserved(target, "Debugger.evaluateOnCallFrame", {
+          callFrameId: frame.callFrameId,
+          expression,
+          returnByValue: true,
+        }),
+      );
+    } catch (cause: unknown) {
+      throw withStorageFailureContext(cause, {
+        stage: "private_seed",
+        session_id: sessionId,
+        script_id: frame.location.scriptId,
+        execution_context_id: contextId ?? null,
+        frame_id: context?.frameId ?? null,
+        script_known: contextId !== undefined,
+        context_known: context !== undefined,
+      });
+    }
+  }
+
+  private async seedContext(
+    target: StorageTarget,
+    context: StorageContext | undefined,
+    evaluate: (
+      expression: string,
+    ) => Promise<{ readonly exceptionDetails?: unknown }>,
+  ): Promise<void> {
     if (this.#closed) return;
     const frameId = context?.frameId;
     if (context === undefined || frameId === undefined)
@@ -536,14 +947,8 @@ export class PlaywrightScenarioStorage {
       "<",
       "\\u003c",
     );
-    const response = await this.sendObserved(
-      target,
-      "Debugger.evaluateOnCallFrame",
-      {
-        callFrameId: frame.callFrameId,
-        expression: `(() => { const seed = ${payload}; for (const [name, value] of seed.local) localStorage.setItem(name, value); for (const [name, value] of seed.session) sessionStorage.setItem(name, value); })()`,
-        returnByValue: true,
-      },
+    const response = await evaluate(
+      `(() => { const seed = ${payload}; for (const [name, value] of seed.local) localStorage.setItem(name, value); for (const [name, value] of seed.session) sessionStorage.setItem(name, value); })()`,
     );
     if (response.exceptionDetails !== undefined)
       throw new BrowserObservationError(
@@ -572,6 +977,7 @@ export class PlaywrightScenarioStorage {
   private async seed(
     target: StorageTarget,
     pause: PausedCallFrames,
+    sessionId: string,
   ): Promise<void> {
     const frame = pause.callFrames[0];
     if (frame === undefined) return;
@@ -579,7 +985,7 @@ export class PlaywrightScenarioStorage {
     let primaryFailure: unknown;
     let hasPrimaryFailure = false;
     try {
-      await this.seedPausedFrame(target, frame);
+      await this.seedPausedFrame(target, frame, sessionId);
     } catch (cause: unknown) {
       primaryFailure = cause;
       hasPrimaryFailure = true;
@@ -603,6 +1009,131 @@ export class PlaywrightScenarioStorage {
     if (this.signal?.aborted === true && resumeFailure === undefined) return;
     if (hasPrimaryFailure) throw primaryFailure;
     if (resumeFailure !== undefined) throw resumeFailure;
+  }
+
+  private attachFlatTarget(
+    parentId: string,
+    event: {
+      readonly sessionId: string;
+      readonly targetId: string;
+      readonly targetType: string;
+      readonly waitingForDebugger: boolean;
+      readonly browserContextId: string | undefined;
+      readonly canAccessOpener: boolean;
+    },
+  ): void {
+    if (this.transport.kind !== "browser") return;
+    const connection = this.transport.connection;
+    const parent = parentId === "" ? undefined : this.#targets.get(parentId);
+    if (parentId !== "" && parent === undefined) return;
+    const { sessionId, waitingForDebugger, canAccessOpener } = event;
+
+    const { topLevelTargetId, shouldInstrument } = this.classifyFlatTarget(
+      parentId,
+      parent,
+      event,
+    );
+
+    const target = this.createTarget(
+      parentId === "" ? undefined : parentId,
+      topLevelTargetId,
+      (method, params, timeoutMs = this.commandTimeoutMs) =>
+        withScenarioCommandDeadline(
+          () => connection.send(method, params, sessionId),
+          timeoutMs,
+          "command",
+          method,
+        ).catch((cause: unknown) => {
+          throw withStorageFailureContext(cause, {
+            stage: "target_command",
+            method,
+            session_id: sessionId,
+            target_id: event.targetId,
+          });
+        }),
+    );
+    target.waitingForDebugger = waitingForDebugger;
+    this.#targets.set(sessionId, target);
+    target.ready = (async () => {
+      try {
+        if (!this.#closed && shouldInstrument) {
+          await this.initializeFlatTarget(
+            target,
+            waitingForDebugger,
+            canAccessOpener,
+          );
+          target.waitingForDebugger = false;
+        } else if (waitingForDebugger) {
+          await withPlaywrightExecutionBoundary(
+            () =>
+              target.send(
+                "Runtime.runIfWaitingForDebugger",
+                undefined,
+                STORAGE_CLEANUP_TIMEOUT_MS,
+              ),
+            STORAGE_CLEANUP_TIMEOUT_MS,
+          );
+          target.waitingForDebugger = false;
+        }
+      } catch (cause: unknown) {
+        if (
+          this.signal?.aborted !== true &&
+          !this.#closed &&
+          (sessionId === this.#rootSessionId ||
+            (this.#targets.get(sessionId) === target &&
+              !isCdpSessionGoneRejection(cause)))
+        )
+          this.fail(cause);
+      }
+    })();
+  }
+
+  private classifyFlatTarget(
+    parentId: string,
+    parent: StorageTarget | undefined,
+    event: {
+      readonly sessionId: string;
+      readonly targetId: string;
+      readonly targetType: string;
+      readonly waitingForDebugger: boolean;
+      readonly browserContextId: string | undefined;
+    },
+  ): { readonly topLevelTargetId: string; readonly shouldInstrument: boolean } {
+    const {
+      sessionId,
+      targetId,
+      targetType,
+      waitingForDebugger,
+      browserContextId,
+    } = event;
+    if (parentId !== "" && parent !== undefined) {
+      return {
+        topLevelTargetId:
+          targetType === "iframe" ? parent.topLevelTargetId : targetId,
+        shouldInstrument: targetType === "iframe" || targetType === "page",
+      };
+    }
+    if (targetType !== "page") {
+      return { topLevelTargetId: targetId, shouldInstrument: false };
+    }
+    if (this.#rootSessionId === undefined) {
+      this.#rootSessionId = sessionId;
+      this.#rootTargetId = targetId;
+      this.#rootBrowserContextId = browserContextId;
+      return { topLevelTargetId: targetId, shouldInstrument: true };
+    }
+    const sameContext =
+      this.#rootBrowserContextId === undefined ||
+      browserContextId === undefined ||
+      browserContextId === this.#rootBrowserContextId;
+    if (!sameContext) {
+      return { topLevelTargetId: targetId, shouldInstrument: false };
+    }
+    if (targetId !== this.#rootTargetId) {
+      if (waitingForDebugger) this.#interceptedPopupTargetIds.add(targetId);
+      else this.#popupSeedCoverageUnknown = true;
+    }
+    return { topLevelTargetId: targetId, shouldInstrument: true };
   }
 
   private attach(
@@ -696,6 +1227,10 @@ export class PlaywrightScenarioStorage {
     })();
   }
 
+  private detachAllTargets(): void {
+    for (const id of this.#targets.keys()) this.targetDetached(id);
+  }
+
   private targetDetached(sessionId: string): void {
     for (const [id, target] of this.#targets)
       if (target.parentId === sessionId) this.targetDetached(id);
@@ -723,6 +1258,11 @@ export class PlaywrightScenarioStorage {
         undefined,
         this.signal,
       );
+      await withPlaywrightExecutionBoundary(
+        () => Promise.all([...this.#popupIdentityProbes]),
+        undefined,
+        this.signal,
+      );
       await withPlaywrightExecutionBoundary(() => work, undefined, this.signal);
       await Promise.resolve();
       if (this.#failure !== undefined) throw this.#failure;
@@ -747,7 +1287,11 @@ export class PlaywrightScenarioStorage {
           cause,
           cleanup: {
             reason: errorMessage(cause),
-            resources: ["browser_transport", "browser_storage_bootstrap"],
+            resources: [
+              "browser_transport",
+              "browser_storage_bootstrap",
+              ...this.#popupIdentityResources.cleanupResources,
+            ],
           },
         },
       );
@@ -763,13 +1307,23 @@ export class PlaywrightScenarioStorage {
     stopLoading: boolean,
   ): Promise<PlaywrightScenarioStorageCleanup> {
     this.#closed = true;
+    if (this.transport.kind === "browser")
+      this.transport.connection.beginCleanupGrace(STORAGE_CLEANUP_TIMEOUT_MS);
     let stopLoadingFailure: { readonly cause: unknown } | undefined;
     if (stopLoading && !this.#loadingStopped) {
       try {
-        const root = this.#targets.get("");
+        const root =
+          this.#rootSessionId === undefined
+            ? undefined
+            : this.#targets.get(this.#rootSessionId);
         if (root !== undefined) {
           await withPlaywrightExecutionBoundary(
-            () => this.cdp.send("Page.stopLoading"),
+            () =>
+              root.send(
+                "Page.stopLoading",
+                undefined,
+                STORAGE_CLEANUP_TIMEOUT_MS,
+              ),
             STORAGE_CLEANUP_TIMEOUT_MS,
           );
           this.#loadingStopped = true;
@@ -801,16 +1355,33 @@ export class PlaywrightScenarioStorage {
 
     let detach = this.#detachPromise;
     if (detach === undefined) {
-      detach = Promise.resolve().then(() => this.cdp.detach());
+      const transport = this.transport;
+      detach = Promise.resolve().then(() =>
+        transport.kind === "browser"
+          ? transport.connection.close()
+          : transport.cdp.detach(),
+      );
       this.#detachPromise = detach;
       void detach.catch(() => {
         if (this.#detachPromise === detach) this.#detachPromise = undefined;
       });
     }
-    await withPlaywrightExecutionBoundary(
-      () => detach,
-      STORAGE_CLEANUP_TIMEOUT_MS,
+    const releases = await Promise.allSettled([
+      withPlaywrightExecutionBoundary(() => detach, STORAGE_CLEANUP_TIMEOUT_MS),
+      withPlaywrightExecutionBoundary(
+        () => this.#popupIdentityResources.close(),
+        STORAGE_CLEANUP_TIMEOUT_MS,
+      ),
+    ]);
+    const failures = releases.flatMap((result) =>
+      result.status === "rejected" ? [result.reason] : [],
     );
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1)
+      throw new AggregateError(
+        failures,
+        "Storage transport and popup identity cleanup failed",
+      );
 
     for (const unsubscribe of this.#unsubscribers.splice(0)) unsubscribe();
     this.#removeListeners();
