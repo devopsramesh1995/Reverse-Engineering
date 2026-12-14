@@ -88,7 +88,7 @@ import { KubernetesAuditEventProbe } from "../domain/linux/kubernetesAuditEventP
 import { recognizeArtifactFormat } from "../domain/artifactFormatRecognition.js";
 import { amigaHunkPrefixGrowth } from "../domain/amigaHunk.js";
 import { parseGitLfsPointer } from "../domain/gitLfsPointer.js";
-import { gzipTarProbePrefixBytes } from "../domain/tarFormat.js";
+import { gzipProbePrefixBytes } from "../domain/gzipPrefix.js";
 import {
   ISO9660_DESCRIPTOR_OFFSET,
   ISO9660_SIGNATURE_BYTES,
@@ -840,7 +840,7 @@ const detectArtifactFormat = async (
     initial.size,
     () => throwIfTargetResolutionCancelled(signal),
   );
-  const gzipProbeBytes = Math.min(initial.size, gzipTarProbePrefixBytes(magic));
+  const gzipProbeBytes = Math.min(initial.size, gzipProbePrefixBytes(magic));
   let recognitionPrefix =
     gzipProbeBytes > magic.length
       ? Buffer.concat([

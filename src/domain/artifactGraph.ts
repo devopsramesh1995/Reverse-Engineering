@@ -154,6 +154,7 @@ export const ARTIFACT_FORMAT_IDS = [
   "deb",
   "labview-rsrc",
   "hermes-bytecode",
+  "warc",
   "unknown",
 ] as const;
 
@@ -232,6 +233,7 @@ const artifactContentFormatSchema = artifactFormatSchema.extract([
   "deb",
   "labview-rsrc",
   "hermes-bytecode",
+  "warc",
   "directory",
   "file",
   "unknown",

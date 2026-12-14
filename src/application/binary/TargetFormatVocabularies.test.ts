@@ -176,6 +176,7 @@ const TARGETS: TargetFixtures = {
   deb: { ...artifact, format: "deb" },
   "labview-rsrc": { ...artifact, format: "labview-rsrc" },
   "hermes-bytecode": { ...artifact, format: "hermes-bytecode" },
+  warc: { ...artifact, format: "warc" },
 };
 
 const provider = { id: "fixture", name: "Fixture", version: "1" } as const;

@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { gzipSync } from "node:zlib";
 import { tarHeader } from "../../tests/fixtures/tar.js";
 
 import { im4p } from "./apple/image4.fixture.js";
@@ -80,6 +81,34 @@ const recognizedFormat = (format: RecognizedArtifactFormat) => ({
   state: "recognized",
   format,
 });
+
+it.each([false, true])("recognizes WARC version lines with gzip=%s", (gzip) => {
+  const bytes = Buffer.from(
+    "WARC/1.1\r\nWARC-Type: resource\r\nContent-Length: 0\r\n\r\n",
+  );
+  expect(recognize(gzip ? gzipSync(bytes) : bytes)).toMatchObject(
+    recognizedFormat("warc"),
+  );
+});
+
+it("checks a split gzip prefix as tar before accepting a WARC version line", () => {
+  const first = gzipSync("WARC/1.1 ");
+  const tar = tarHeader({ name: "WARC/1.1 report", zeroMetadata: true }, 0);
+  expect(
+    recognize(Buffer.concat([first, gzipSync(tar.subarray(9))])),
+  ).toMatchObject(recognizedFormat("tar"));
+  expect(
+    recognize(Buffer.concat([gzipSync("WAR"), gzipSync("C/1.1\r\n")])),
+  ).toMatchObject(recognizedFormat("warc"));
+});
+
+it.each(["WARC/1.", "WARC/not-a-version\r\n", "ordinary text\r\n"])(
+  "does not claim an incomplete or unrelated WARC prefix: %s",
+  (text) => {
+    for (const bytes of [Buffer.from(text), gzipSync(text)])
+      expect(recognize(bytes)?.format).not.toBe("warc");
+  },
+);
 
 // Binary target resolution refuses these files and inventory keeps them as
 // plain files; both now act on this one refusal instead of their own checks.

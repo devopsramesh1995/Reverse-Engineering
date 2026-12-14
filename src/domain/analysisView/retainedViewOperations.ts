@@ -61,6 +61,7 @@ export const RETAINED_VIEW_OPERATIONS = {
   analyze_function: ANALYSIS_CONTRACT_DETAIL,
   inspect_web_network_capture: AGENT_BUDGET,
   inspect_pcap_capture: AGENT_BUDGET,
+  inspect_warc_archive: CONTRACT_DETAIL,
   inspect_evtx_archive: AGENT_BUDGET,
   procedure_pseudo_code: ANALYSIS_AGENT_BUDGET,
   read_bytes: ANALYSIS_AGENT_BUDGET,

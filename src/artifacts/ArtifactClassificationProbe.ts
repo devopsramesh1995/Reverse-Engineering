@@ -28,7 +28,7 @@ import {
   ISO9660_SIGNATURE_BYTES,
 } from "../domain/iso9660/iso9660Structures.js";
 import { KubernetesAuditEventProbe } from "../domain/linux/kubernetesAuditEventProbe.js";
-import { gzipTarProbePrefixBytes } from "../domain/tarFormat.js";
+import { gzipProbePrefixBytes } from "../domain/gzipPrefix.js";
 import {
   amigaHunkPrefixDecision,
   amigaHunkPrefixGrowth,
@@ -323,7 +323,7 @@ export const createArtifactClassificationProbe = (
     return Math.max(
       (signatureLimit ??= Math.max(
         ARTIFACT_CLASSIFICATION_PREFIX_BYTES,
-        gzipTarProbePrefixBytes(blocks[0]!),
+        gzipProbePrefixBytes(blocks[0]!),
       )),
       amigaPrefixLimit,
     );

@@ -725,6 +725,7 @@ const NON_ZIP_FORMATS = {
     ...plain,
     role: "resource",
   }),
+  warc: described("warc", { ...plain, role: "resource" }),
   entitlements: described("entitlements", plain),
   directory: container("directory", {
     absentInventory: "unavailable",

@@ -62,7 +62,13 @@ import { hasHermesBytecodeHeader } from "./javascript/hermesBytecode.js";
 import { observePythonBytecodePrefix } from "./python/pythonBytecodeIdentity.js";
 import { hasEvtxHeader } from "./evtxArchive/evtxArchiveFormat.js";
 import { hasSqliteHeader } from "./sqliteFormat.js";
-import { recognizeTarPrefix, tarHeaderRefusal } from "./tarFormat.js";
+import { readGzipPrefix } from "./gzipPrefix.js";
+import {
+  recognizeTarPrefix,
+  TAR_BLOCK_BYTES,
+  tarHeaderRefusal,
+} from "./tarFormat.js";
+import { hasWarcHeader } from "./warcArchive/warcArchiveFormat.js";
 import {
   hasDdsHeader,
   hasGlbHeader,
@@ -93,6 +99,7 @@ export const STANDALONE_ARTIFACT_FORMATS = [
   "esp-nvs",
   "deb",
   "labview-rsrc",
+  "warc",
 ] as const;
 
 export type StandaloneArtifactFormat =
@@ -217,10 +224,16 @@ export const ARTIFACT_FORMAT_RECOGNIZERS = [
   // A valid ustar or GNU header, or a gzip member whose first block is one.
   // Its magic and checksum outrank the printable magics below, which a tar's
   // first member name can spell, such as `GDPC`, `UnityFS` or `EX-`.
-  ({ prefix }) =>
-    recognizeTarPrefix(prefix) === undefined
-      ? undefined
-      : { state: "recognized", format: "tar" },
+  ({ prefix }) => {
+    // A WARC version can also be a member name. Check the tar block first
+    // and share the same bounded decode for both gzip-wrapped formats.
+    const decoded = readGzipPrefix(prefix, TAR_BLOCK_BYTES);
+    if (recognizeTarPrefix(prefix, decoded) !== undefined)
+      return { state: "recognized", format: "tar" };
+    return decoded !== null && hasWarcHeader(decoded)
+      ? { state: "recognized", format: "warc" }
+      : undefined;
+  },
   when("godot-pck", hasGodotPckHeader),
   when("unityfs", hasUnityFsHeader),
   when(
@@ -228,6 +241,7 @@ export const ARTIFACT_FORMAT_RECOGNIZERS = [
     (prefix) => hasWxapkgEncryptedMagic(prefix) || hasWxapkgHeader(prefix),
   ),
   when("apple-img4", hasImage4Prefix),
+  when("warc", hasWarcHeader),
   when("mql-program", hasMqlProgramMagic),
   // An invalid tar header is refused only after those magics: their own
   // content can hold `ustar` at 257 without a valid tar checksum.

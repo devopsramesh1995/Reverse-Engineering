@@ -5,7 +5,7 @@ import { crc32, createInflateRaw, type InflateRaw } from "node:zlib";
 import { readArtifactFileBytes } from "../ArtifactFileRange.js";
 import { assertArtifactReadActive } from "../../resources/index.js";
 import { OwnerCancellation } from "../../domain/analysisErrorCore.js";
-import { hasGzipMagic } from "../../domain/tarFormat.js";
+import { hasGzipMagic } from "../../domain/gzipPrefix.js";
 import { readUint16At, readUint32At } from "../../domain/binaryContainer.js";
 import {
   ParseFailureError,
