@@ -1,42 +1,18 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { deflateSync } from "node:zlib";
 import { expect } from "vitest";
 
 import { artifactInventoryResultSchema } from "../../src/domain/artifactGraph.js";
 import { artifactInspectionResultSchema } from "../../src/domain/artifactInspection.js";
 import { parseEvidence } from "../../src/domain/evidence.js";
+import {
+  swfBinaryData as binary,
+  swfMovie as movie,
+  swfTag as tag,
+} from "../fixtures/swfMovie.js";
 import { createTestTempDirectory } from "../fixtures/temporaryDirectory.js";
 import { cliTest } from "../support/cli/cliFixture.js";
 import { sha256 } from "../support/sha256.js";
-
-const tag = (code: number, bytes = Buffer.alloc(0)) => {
-  const long = bytes.length >= 63;
-  const header = Buffer.alloc(long ? 6 : 2);
-  header.writeUInt16LE((code << 6) | (long ? 63 : bytes.length));
-  if (long) header.writeInt32LE(bytes.length, 2);
-  return Buffer.concat([header, bytes]);
-};
-
-const movie = (tags: readonly Buffer[], signature = "FWS"): Buffer => {
-  // RECT with 6-bit coordinates (-10, 20, -2, 21), followed by 24.5 fps and 1 frame.
-  const rectAndFrames = Buffer.from([0x36, 0xca, 0x7c, 0xa8, 0x80, 24, 1, 0]);
-  const body = Buffer.concat([rectAndFrames, ...tags, tag(0)]);
-  const header = Buffer.alloc(8);
-  header.write(signature);
-  header[3] = 13;
-  header.writeUInt32LE(header.length + body.length, 4);
-  return Buffer.concat([
-    header,
-    signature === "CWS" ? deflateSync(body) : body,
-  ]);
-};
-
-const binary = (id: number, bytes: Buffer): Buffer => {
-  const header = Buffer.alloc(6);
-  header.writeUInt16LE(id);
-  return tag(87, Buffer.concat([header, bytes]));
-};
 
 const readInventory = (response: unknown) => {
   const inspection = artifactInspectionResultSchema.parse(
@@ -196,14 +172,14 @@ cliTest(
       ["short-binary-tag", invalidTag, unsupported("malformed"), []],
       [
         "tag-budget",
-        movie([tag(1)]),
+        // Two ShowFrame tags and the End tag.
+        movie([tag(1), tag(1)]),
         {
-          code: "partial",
+          code: "resource_constraint",
           details: {
             reader_limit: {
               parameter: "artifact_limits.swf.tag_count",
               effective_value: 1,
-              required_value: 2,
             },
           },
         },
@@ -213,7 +189,7 @@ cliTest(
         "decoded-budget",
         aboveDefault,
         {
-          code: "partial",
+          code: "resource_constraint",
           details: {
             reader_limit: {
               parameter: "artifact_limits.swf.movie_bytes",
@@ -228,7 +204,7 @@ cliTest(
         "call-budget",
         valid,
         {
-          code: "partial",
+          code: "resource_constraint",
           details: {
             reader_limit: {
               parameter: "artifact_limits.expanded_bytes",
@@ -248,20 +224,39 @@ cliTest(
       expect(result.json, result.stdout + result.stderr).toMatchObject(
         expected,
       );
+      // Tags are counted while walking the movie, which declares no tag
+      // count, so a tag-budget refusal advises no requirement.
+      if (name === "tag-budget")
+        expect(result.json).not.toHaveProperty(
+          "details.reader_limit.required_value",
+        );
     }
 
-    const recovered = await cli.run({
-      arguments: [
-        "inspect-artifact",
-        join(root, "tag-budget"),
-        "--artifact-limits",
-        '{"swf":{"tag_count":2}}',
-        "--json",
-      ],
+    const tagBudget = (count: number) =>
+      cli.run({
+        arguments: [
+          "inspect-artifact",
+          join(root, "tag-budget"),
+          "--artifact-limits",
+          JSON.stringify({ swf: { tag_count: count } }),
+          "--json",
+        ],
+      });
+    // One more tag than the budget is not enough for this movie.
+    const stillRefused = await tagBudget(2);
+    expect(stillRefused.exitCode).toBe(1);
+    expect(stillRefused.json).toMatchObject({
+      details: {
+        reader_limit: {
+          parameter: "artifact_limits.swf.tag_count",
+          effective_value: 2,
+        },
+      },
     });
+    const recovered = await tagBudget(3);
     expect(recovered.exitCode, recovered.stdout + recovered.stderr).toBe(0);
     expect(readInventory(recovered.json).effective_limits?.swf?.tag_count).toBe(
-      2,
+      3,
     );
   },
 );
@@ -270,7 +265,7 @@ cliTest.for([
   {
     field: "binary_data_count",
     tags: [binary(1, Buffer.from("A")), binary(2, Buffer.from("B"))],
-    required: 2,
+    exact: 2,
   },
   {
     field: "symbol_bytes",
@@ -279,11 +274,11 @@ cliTest.for([
       tag(76, Buffer.from("\x01\0\x01\0A\0")),
       tag(76, Buffer.from("\x01\0\x02\0B\0")),
     ],
-    required: 12,
+    exact: 12,
   },
 ] as const)(
   "admits SWF at the exact $field limit and refuses one unit below it",
-  async ({ field, tags, required }, { cli }) => {
+  async ({ field, tags, exact }, { cli }) => {
     const root = await createTestTempDirectory("rea-swf-boundary-");
     const path = join(root, "movie.swf");
     await writeFile(path, movie(tags));
@@ -298,24 +293,27 @@ cliTest.for([
         ],
       });
 
-    const refused = await inspect(required - 1);
+    const refused = await inspect(exact - 1);
     expect(refused.exitCode).toBe(1);
     expect(refused.json).toMatchObject({
-      code: "partial",
+      code: "resource_constraint",
       details: {
         reader_limit: {
           parameter: `artifact_limits.swf.${field}`,
-          effective_value: required - 1,
-          required_value: required,
+          effective_value: exact - 1,
           applies_at: "next_operation",
         },
       },
     });
+    // The walk stops at the first excess, so the movie's total is unknown.
+    expect(refused.json).not.toHaveProperty(
+      "details.reader_limit.required_value",
+    );
 
-    const recovered = await inspect(required);
+    const recovered = await inspect(exact);
     expect(recovered.exitCode, recovered.stdout + recovered.stderr).toBe(0);
     expect(readInventory(recovered.json).effective_limits?.swf?.[field]).toBe(
-      required,
+      exact,
     );
   },
 );

@@ -14,6 +14,11 @@ const selectors = [
   ["trace-call-path", "start", "trace_call_path"],
 ] as const;
 
+const selectorRunOptions = (command: string, selection: readonly string[]) => ({
+  arguments: [command, "does-not-exist", ...selection, "--format", "json"],
+  environment: { REA_LOG_LEVEL: "silent" },
+});
+
 describe("CLI analysis selector boundaries", () => {
   cliTest(
     "accepts file offsets and rejects mixed coordinate selectors before opening a target",
@@ -55,16 +60,7 @@ describe("CLI analysis selector boundaries", () => {
           [[], "missing_argument"],
           [["first", `--${option}=-second`], "invalid_value"],
         ] as const) {
-          const result = await cli.run({
-            arguments: [
-              command,
-              "does-not-exist",
-              ...selection,
-              "--format",
-              "json",
-            ],
-            environment: { REA_LOG_LEVEL: "silent" },
-          });
+          const result = await cli.run(selectorRunOptions(command, selection));
           expect(result.exitCode).not.toBe(0);
           expect(result.json).toMatchObject({
             code: "invalid_request",
@@ -78,16 +74,7 @@ describe("CLI analysis selector boundaries", () => {
       async ({ cli }) => {
         for (const selection of [[""], [`--${option}=`]]) {
           const label = `${command} ${JSON.stringify(selection)}`;
-          const result = await cli.run({
-            arguments: [
-              command,
-              "does-not-exist",
-              ...selection,
-              "--format",
-              "json",
-            ],
-            environment: { REA_LOG_LEVEL: "silent" },
-          });
+          const result = await cli.run(selectorRunOptions(command, selection));
           expect(result.exitCode, label).not.toBe(0);
           expect(result.json, label).toMatchObject({
             code: "VALIDATION_ERROR",
@@ -98,16 +85,9 @@ describe("CLI analysis selector boundaries", () => {
     cliTest(
       `keeps named ${command} dash values out of global-option parsing`,
       async ({ cli }) => {
-        const result = await cli.run({
-          arguments: [
-            command,
-            "does-not-exist",
-            `--${option}=--help`,
-            "--format",
-            "json",
-          ],
-          environment: { REA_LOG_LEVEL: "silent" },
-        });
+        const result = await cli.run(
+          selectorRunOptions(command, [`--${option}=--help`]),
+        );
         expect(result.exitCode).not.toBe(0);
         expect(result.json).toMatchObject({ code: "target_unavailable" });
       },
@@ -124,16 +104,7 @@ describe("CLI analysis selector boundaries", () => {
           ["selector", `--${option}=selector`],
         ]) {
           const label = `${command} ${selection.join(" ")}`;
-          const result = await cli.run({
-            arguments: [
-              command,
-              "does-not-exist",
-              ...selection,
-              "--format",
-              "json",
-            ],
-            environment: { REA_LOG_LEVEL: "silent" },
-          });
+          const result = await cli.run(selectorRunOptions(command, selection));
           expect(result.exitCode, label).not.toBe(0);
           expect(result.json, label).toMatchObject({
             code: "target_unavailable",
