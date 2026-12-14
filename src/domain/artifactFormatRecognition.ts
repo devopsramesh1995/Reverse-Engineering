@@ -41,6 +41,7 @@ import { hasBfltMagic } from "./bfltExecutable.js";
 import { hasMqlProgramMagic } from "./mqlProgram.js";
 import { hasNroMagic, hasNsoMagic } from "./switchExecutable.js";
 import { hasUnityFsHeader } from "./unityfsFormat.js";
+import { hasCompoundFileSignature } from "./windows/compoundFile.js";
 import { hasMftFileRecordHeader } from "./windows/ntfsMft.js";
 import { hasSystemdJournalHeader } from "./linux/systemdJournal.js";
 import { hasAuditdLogRecord } from "./linux/auditdLog.js";
@@ -328,6 +329,7 @@ export const ARTIFACT_FORMAT_RECOGNIZERS = [
       : { state: "refused", format: "esp-image", reason: ESP8266_REFUSAL };
   },
   when("fit", hasFitImagesNode),
+  when("compound-file", hasCompoundFileSignature),
   when("swf", (prefix) => swfSignature(prefix) !== undefined),
   when("ntfs-mft", hasMftFileRecordHeader),
   when("systemd-journal", hasSystemdJournalHeader),

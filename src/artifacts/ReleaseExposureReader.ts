@@ -549,13 +549,22 @@ const scanOccurrences = async (
       input.snapshot !== null
     )
       continue;
-    const packaged = packageAncestor(occurrence, byId, formatOf);
-    const format = formatOf(occurrence);
     const logical = occurrence.logical_path;
+    const companion = hasCompanionName(logical);
+    // Deep compound-file inventories retain parent links even for flat
+    // ordinal labels. Avoid walking the full chain for each unused location.
+    if (
+      occurrence.entry_kind !== "file" &&
+      occurrence.entry_kind !== "symlink" &&
+      !companion
+    )
+      continue;
     const location = diskPath(input, occurrence, byId, formatOf) ?? logical;
-    if (hasCompanionName(logical)) state.companionPaths.add(location);
+    if (companion) state.companionPaths.add(location);
     noteUnfollowedMapLink(state, occurrence.entry_kind, logical, location);
     if (occurrence.entry_kind !== "file") continue;
+    const packaged = packageAncestor(occurrence, byId, formatOf);
+    const format = formatOf(occurrence);
     const nativeFormat = nativeFormatOf(occurrence, nodeFormat);
     const onDisk =
       nativeFormat !== null &&
@@ -2436,19 +2445,14 @@ const readOccurrence = async (
     );
   }
   if (located !== null && !compressed && parent !== undefined) {
-    if (
-      input.snapshot !== null &&
-      parent.parent_occurrence_id === null &&
-      located.offset >= 0 &&
-      located.offset + located.length <= input.snapshot.length
-    )
-      return fitAllowance(
-        input.snapshot.subarray(
-          located.offset,
-          located.offset + located.length,
-        ),
-        budget,
-      );
+    // A storage directory describes inventory structure. The selected file's
+    // verified snapshot owns the byte ranges even below those directories.
+    if (input.snapshot !== null) {
+      const end = located.offset + located.length;
+      if (located.offset < 0 || end > input.snapshot.length)
+        return { kind: "unread" };
+      return fitAllowance(input.snapshot.subarray(located.offset, end), budget);
+    }
     const parentPath = diskPath(input, parent, byId, formatOf);
     if (parentPath !== null) {
       const bytes = await readSpan(
