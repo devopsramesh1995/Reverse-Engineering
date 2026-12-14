@@ -320,7 +320,7 @@ const defaultSummaryAnswer = (
       withheld: true,
       withheldSummaryBytes: overflow.bytesAtLeast,
     }),
-  } as JsonValue;
+  } as unknown as JsonValue;
 };
 
 /** Retain an operation's normal summary without claiming its result exceeded a budget. */
