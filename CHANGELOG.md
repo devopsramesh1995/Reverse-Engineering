@@ -50,6 +50,8 @@
 
 ### Fixes
 
+- Reduce memory used to retain bounded process diagnostics when output arrives in small chunks. [#19447](https://github.com/morluto/rea/pull/19447). Thanks @ShuaixinHuang.
+
 - Derive Windows shortcut target extensions with the recorded path's Win32 or verbatim namespace, preserving opaque ANSI path evidence and uncertainty for ambiguous drive/URI spellings. [#10280](https://github.com/morluto/rea/pull/10280). Thanks @XiaoBinGan.
 
 - Preserve partial JavaScript route results by aggregating omitted semantic occurrences before worker transfer and application fitting. [#19504](https://github.com/morluto/rea/pull/19504).
