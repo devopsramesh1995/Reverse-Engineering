@@ -217,13 +217,15 @@ export const runDirectOnTarget =
     if (sessionTarget === undefined)
       throw new Error(`${operation} declares no session target`);
     const evidenceOutput = delivery?.evidenceOutput;
+    const invocation = cliPublicationInvocation();
     const defaultSummary =
       delivery !== undefined &&
+      invocation.hasFilterOutput !== true &&
       defaultsToRetainedSummary(operation, input, delivery.detail);
     if (
       defaultSummary &&
       evidenceOutput === undefined &&
-      cliPublicationInvocation().retention === undefined
+      invocation.retention === undefined
     )
       return projectAnalysisError(defaultSummaryRetentionError(operation));
     const result = await runDirectAnalysis(

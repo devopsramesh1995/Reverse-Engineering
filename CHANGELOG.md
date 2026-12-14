@@ -50,7 +50,7 @@
 
 ### Fixes
 
-- Default unbounded call-path queries to a retained summary across CLI and MCP, preserving explicit detail and traversal bounds.
+- Default unbounded call-path queries to a retained summary across CLI and MCP, preserving explicit detail and traversal bounds. Preserve output filters and cancellation, and keep oversized summary responses within the selected delivery budget.
 
 - Honor cancellation before allocating LZ4 output, including for empty blocks. [#19438](https://github.com/morluto/rea/pull/19438). Thanks @ShuaixinHuang01.
 

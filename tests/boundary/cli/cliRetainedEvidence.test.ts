@@ -1,3 +1,4 @@
+import { OwnedStagedOutput } from "../../../src/filesystem/OwnedStagedOutput.js";
 import * as cliRetention from "../../../src/cli/cliEvidenceRetention.js";
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -1283,3 +1284,56 @@ it("budgets completed partial facts after a default-summary cache refusal withou
   expect(JSON.stringify(output)).toContain("--detail complete");
   expect(retain).not.toHaveBeenCalled();
 });
+
+it.each([true, false])(
+  "preserves pre-commit cache cancellation (default summary=%s)",
+  async (defaultSummary) => {
+    const root = await createTestTempDirectory("rea-cache-cancellation-");
+    const target = join(root, "bytes");
+    const directory = join(root, "cache");
+    await writeFile(target, randomBytes(1024 * 1024));
+    const inspected = await createByteEntropyService().inspect({
+      path: target,
+      block_size: 256,
+    });
+    if (!inspected.ok) throw inspected.error;
+    const controller = new AbortController();
+    const original = OwnedStagedOutput.prototype.assertReadyForPublication;
+    let attempts = 0;
+    const seam = vi
+      .spyOn(OwnedStagedOutput.prototype, "assertReadyForPublication")
+      .mockImplementationOnce(async function (
+        this: OwnedStagedOutput,
+        ...args: Parameters<OwnedStagedOutput["assertReadyForPublication"]>
+      ) {
+        attempts += 1;
+        await Reflect.apply(original, this, args);
+        controller.abort(new Error("cache publication interrupted"));
+      });
+    onTestFinished(() => seam.mockRestore());
+    const output = await withCliEvidencePublication(
+      async () => {
+        const output = await publishCliAnalysisEvidence(inspected, {
+          operation: "inspect_byte_entropy",
+          signal: controller.signal,
+          detail: undefined,
+          defaultSummary,
+          evidenceOutput: undefined,
+        });
+        expect(cliEvidencePublicationReceipt()).toBeUndefined();
+        return output;
+      },
+      {
+        retention: { directory, capBytes: 16 * 1024 * 1024 },
+        agentBudgetSeed: "4096",
+      },
+    );
+    expect(output).toMatchObject({
+      code: "cancelled",
+      details: { partial_observation: inspected.value },
+    });
+    expect(output).not.toHaveProperty("evidence_bundle");
+    expect(attempts).toBe(1);
+    expect(await files(directory)).toEqual([]);
+  },
+);

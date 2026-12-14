@@ -537,11 +537,10 @@ export const createAnalysisToolHandler =
         ? deliveryDetail(rawInput)
         : { detail: undefined, input: rawInput };
     const { input } = selected;
-    const detail =
+    const defaultSummary =
       options.detail === "delivery" &&
-      defaultsToRetainedSummary(contract.name, input, selected.detail)
-        ? "summary"
-        : selected.detail;
+      defaultsToRetainedSummary(contract.name, input, selected.detail);
+    const detail = defaultSummary ? "summary" : selected.detail;
     if (detail === "summary") {
       const ready = requireAnalysisViewRetention(contract.name, retention);
       if (!ready.ok) return server.delivery.toCallToolResult(ready, contract);
@@ -568,6 +567,26 @@ export const createAnalysisToolHandler =
         const analyzed = await logToolExecution(logger, contract.name, () =>
           analyze(input, analysis, { signal, progress }),
         );
+        if (defaultSummary && analyzed.ok) {
+          const summary = summarizeRetainedAnalysis(
+            analyzed.value.evidence,
+            retention,
+          );
+          const response = summary.ok
+            ? server.delivery.toDefaultSummaryToolResult(
+                analyzed.value.evidence,
+                summary.value,
+                contract,
+                retention.recordEvidence,
+              )
+            : deliverEvidenceResult(
+                server,
+                summary,
+                contract,
+                retention.recordEvidence,
+              );
+          return progress.complete(response);
+        }
         const response =
           !analyzed.ok || detail === "summary"
             ? deliverEvidenceResult(

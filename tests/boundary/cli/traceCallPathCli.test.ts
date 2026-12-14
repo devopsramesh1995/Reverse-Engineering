@@ -52,6 +52,7 @@ interface CallPathFixtureOptions {
   readonly symbols?: Readonly<Record<string, string>>;
   readonly callees?: Readonly<Record<string, RelationshipReply>>;
   readonly callers?: Readonly<Record<string, RelationshipReply>>;
+  readonly agentResultBudgetBytes?: number;
   readonly cachePolicy?: "snapshot" | "live";
   readonly close?: AnalysisClient["close"];
 }
@@ -164,6 +165,13 @@ const createCallPathCli = async (options: CallPathFixtureOptions) => {
       USERPROFILE: directory,
       XDG_CACHE_HOME: directory,
       NO_UPDATE_NOTIFIER: "1",
+      ...(options.agentResultBudgetBytes === undefined
+        ? {}
+        : {
+            REA_AGENT_RESULT_BUDGET_BYTES: String(
+              options.agentResultBudgetBytes,
+            ),
+          }),
     },
     registrations: [],
   });
@@ -696,3 +704,83 @@ describe("rea trace-call-path CLI workflow", () => {
     expect(complete.exitCode).toBe(0);
   });
 });
+
+it.each([[], ["--no-retain"]])(
+  "honors explicit output filtering with retention options %j",
+  async (...retentionFlags) => {
+    const fixture = await createCallPathCli({
+      symbols: { _start: "0x1000", _goal: "0x3000" },
+      callees: {
+        "0x1000": { related: ["0x2000"], coverage: COMPLETE_COVERAGE },
+        "0x2000": { related: ["0x3000"], coverage: COMPLETE_COVERAGE },
+      },
+    });
+    const result = await fixture.run(
+      [
+        "_start",
+        "_goal",
+        ...retentionFlags,
+        "--filter-output",
+        "normalized_result.goal_status",
+      ],
+      true,
+    );
+    expect(result.exitCode, JSON.stringify(result.output)).toBe(0);
+    expect(result.output).toEqual({
+      normalized_result: { goal_status: "reached" },
+    });
+    expect(fixture.reads).toContain("procedure_callees:0x1000");
+  },
+);
+
+it.each([false, true])(
+  "withholds an oversized default summary after retaining its parent (explicit file=%s)",
+  async (explicitFile) => {
+    const limitations = Array.from(
+      { length: 20 },
+      (_, index) => String(index) + ":" + "c".repeat(220),
+    );
+    const fixture = await createCallPathCli({
+      agentResultBudgetBytes: 4096,
+      callees: {
+        "0x1000": { related: [], coverage: COMPLETE_COVERAGE, limitations },
+      },
+    });
+    const selectedPath = join(fixture.directory, "saved.json");
+    const result = await fixture.run(
+      [
+        "0x1000",
+        ...(explicitFile
+          ? ["--no-retain", "--evidence_output", selectedPath]
+          : []),
+      ],
+      true,
+    );
+    expect(result.exitCode, JSON.stringify(result.output)).toBe(0);
+    expect(result.output).not.toHaveProperty("summary");
+    expect(
+      Buffer.byteLength(JSON.stringify(result.output)),
+    ).toBeLessThanOrEqual(4096);
+    const output = z
+      .object({
+        evidence_bundle: z.object({ path: z.string() }),
+        delivery: z
+          .object({
+            evidence_id: z.string(),
+            budget_bytes: z.literal(4096),
+            note: z.string(),
+          })
+          .loose(),
+      })
+      .parse(result.output);
+    expect(output.delivery.note).toContain("selected summary response");
+    const bundle = JSON.parse(
+      await readFile(output.evidence_bundle.path, "utf8"),
+    ) as { records: unknown[] };
+    const parent = bundle.records
+      .map(parseEvidence)
+      .find((evidence) => evidence.evidence_id === output.delivery.evidence_id);
+    expect(parent?.operation).toBe("trace_call_path");
+    expect(JSON.stringify(parent)).toContain(limitations[19]);
+  },
+);

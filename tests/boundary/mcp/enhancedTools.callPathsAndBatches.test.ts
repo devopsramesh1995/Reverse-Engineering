@@ -67,6 +67,7 @@ const relationshipExecution = (
 const connectCallPathSession = async (
   callees: Readonly<Record<string, readonly string[]>>,
   environment: Readonly<NodeJS.ProcessEnv> = process.env,
+  limitations: readonly string[] = [],
 ) => {
   const directory = await createTestTempDirectory("rea-call-path-budget-");
   const targetPath = join(directory, "fixture.macho");
@@ -115,7 +116,7 @@ const connectCallPathSession = async (
           return relationshipExecution(String(parameters.procedure));
         if (operation === "procedure_callees") {
           const related = callees[String(parameters.procedure)] ?? [];
-          return relationshipExecution(related, [], completeCoverage);
+          return relationshipExecution(related, limitations, completeCoverage);
         }
         return err(
           new AnalysisCapabilityUnavailableError(
@@ -1268,4 +1269,47 @@ it("refuses an unbounded default summary before a fixed provider runs without re
   expect(reply.isError).toBe(true);
   expect(JSON.stringify(reply)).toContain("detail complete");
   expect(calls).toBe(0);
+});
+
+it("withholds an oversized default summary while retaining the complete MCP parent", async () => {
+  const limitations = Array.from(
+    { length: 20 },
+    (_, index) => String(index) + ":" + "c".repeat(220),
+  );
+  const client = await connectCallPathSession(
+    { "0x1": [] },
+    { ...process.env, [AGENT_RESULT_BUDGET_ENVIRONMENT]: "4096" },
+    limitations,
+  );
+  const response = await client.callTool({
+    name: "trace_call_path",
+    arguments: { start: "0x1" },
+  });
+  const { error } = parseMcpToolError(response);
+  expect(Buffer.byteLength(JSON.stringify({ error }))).toBeLessThanOrEqual(
+    4096,
+  );
+  expect(error.code).toBe("resource_constraint");
+  const delivery = (
+    error.details?.reported_limits as {
+      agent_budget: { evidence_id: string; note: string };
+    }
+  ).agent_budget;
+  expect(delivery.note).toContain("selected summary response");
+  const reply = await client.callTool({
+    name: "get_evidence_bundle",
+    arguments: {
+      detail: "records",
+      filters: { evidence_id: delivery.evidence_id },
+      limit: 1,
+    },
+  });
+  expect(reply.isError, JSON.stringify(reply)).not.toBe(true);
+  const result = toolContract("get_evidence_bundle").outputSchema.parse(
+    reply.structuredContent,
+  );
+  const selection = evidenceRecordSelectionSchema.parse(result.result);
+  expect(selection.records).toHaveLength(1);
+  expect(selection.records[0]?.operation).toBe("trace_call_path");
+  expect(JSON.stringify(selection.records[0])).toContain(limitations[19]);
 });

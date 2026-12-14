@@ -1,4 +1,7 @@
-import { AnalysisCapabilityUnavailableError } from "../domain/analysisErrorCore.js";
+import {
+  AnalysisCancelledError,
+  AnalysisCapabilityUnavailableError,
+} from "../domain/analysisErrorCore.js";
 import { ANALYSIS_VIEW_PROVIDER } from "../domain/investigationProviders.js";
 import {
   explicitValuesOccurIn,
@@ -36,6 +39,7 @@ import {
 } from "./analysisEvidenceDeliveryOptions.js";
 import {
   agentBudgetDelivery,
+  selectedSummaryOverflow,
   budgetedSummaryBytes,
   currentAgentResultBudget,
   failureEnvelopeBytes,
@@ -253,6 +257,11 @@ export const publishCliAnalysisEvidence = async (
     summary: published.value.delivered,
     evidence_bundle: published.value.receipt,
   };
+  if (defaultSummary)
+    return defaultSummaryAnswer(complete, answer, input, {
+      kind: "evidence-file",
+      path: revealsSensitiveValue(outputPath, input) ? undefined : outputPath,
+    });
   return published.value.budgeted && overBudget !== undefined
     ? budgetedSummaryAnswer(answer, (withheld) =>
         overBudget(
@@ -283,6 +292,37 @@ export const defaultSummaryRetentionError = (
     },
   );
 
+/** Keep a fitting default summary normal; withhold only a measured oversized response. */
+const defaultSummaryAnswer = (
+  complete: Evidence,
+  answer: {
+    readonly summary: Evidence;
+    readonly evidence_bundle: JsonValue;
+    readonly retention_failure?: string;
+  },
+  input: CliEvidencePublication,
+  recovery: AgentBudgetRecovery,
+): JsonValue => {
+  const overflow = selectedSummaryOverflow(
+    answer as unknown as JsonValue,
+    cliPublicationInvocation().agentBudgetSeed,
+  );
+  if (overflow === undefined) return answer as unknown as JsonValue;
+  const { summary: _withheld, ...receipt } = answer;
+  return {
+    ...receipt,
+    delivery: agentBudgetDelivery({
+      operation: input.operation,
+      evidenceId: complete.evidence_id,
+      completeBytes: jsonValueByteLength(complete),
+      budget: overflow.budget,
+      recovery,
+      withheld: true,
+      withheldSummaryBytes: overflow.bytesAtLeast,
+    }),
+  } as JsonValue;
+};
+
 /** Retain an operation's normal summary without claiming its result exceeded a budget. */
 const deliverDefaultSummary = async (
   complete: Evidence,
@@ -298,13 +338,24 @@ const deliverDefaultSummary = async (
     prepared.value.delivered,
   );
   if (retained?.ok === true)
-    return {
-      summary: prepared.value.delivered,
-      evidence_bundle: retained.value.receipt,
-      ...(retained.value.retentionFailure === undefined
-        ? {}
-        : { retention_failure: retained.value.retentionFailure }),
-    };
+    return defaultSummaryAnswer(
+      complete,
+      {
+        summary: prepared.value.delivered,
+        evidence_bundle: retained.value.receipt,
+        ...(retained.value.retentionFailure === undefined
+          ? {}
+          : { retention_failure: retained.value.retentionFailure }),
+      },
+      input,
+      {
+        kind: "cache-file",
+        path: retained.value.path,
+        ...(retained.value.retentionFailure === undefined
+          ? {}
+          : { reason: retained.value.retentionFailure }),
+      },
+    );
   if (retained?.ok === false && retained.error.reportError !== undefined)
     return projectFailure(retained.error.reportError);
   const reason =
@@ -543,7 +594,9 @@ const retainSummaryEvidence = async (
           ? { committed: error }
           : error.cleanupIncomplete
             ? { cleanupIncomplete: error }
-            : {}),
+            : error instanceof AnalysisCancelledError
+              ? { cancelled: error }
+              : {}),
       });
     },
   });
@@ -595,6 +648,12 @@ const retainSummaryEvidence = async (
       return err({
         reason: redactedReason,
         reportError: kept.error.cleanupIncomplete,
+        committed: false,
+      });
+    if (kept.error.cancelled !== undefined)
+      return err({
+        reason: redactedReason,
+        reportError: kept.error.cancelled,
         committed: false,
       });
     return err({ reason: redactedReason });
