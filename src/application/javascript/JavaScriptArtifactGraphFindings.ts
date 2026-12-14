@@ -45,6 +45,12 @@ type StaticStorage = JavaScriptStaticAnalysis["storage"][number];
 type StaticRolePath = JavaScriptStaticAnalysis["role_paths"][number];
 type StaticSourceMap = JavaScriptStaticAnalysis["source_map_urls"][number];
 
+/** Worker, service-worker, and worklet scripts are URLs, not module specifiers. */
+const isScriptUrlReference = (
+  kind: StaticReference["kind"],
+): kind is "worker" | "service-worker" | "worklet" =>
+  kind === "worker" || kind === "service-worker" || kind === "worklet";
+
 interface FindingInput<Value> {
   readonly file: JavaScriptArtifactFile;
   readonly asset: ApplicationNode;
@@ -275,9 +281,9 @@ const addReference = (
     targets.add(resolved.path);
     omissions.imports.set(input.file.path, targets);
   }
-  if (input.value.kind === "worker" || input.value.kind === "service-worker") {
+  if (isScriptUrlReference(input.value.kind)) {
     const worker = context.accumulator.addNode({
-      kind: input.value.kind === "worker" ? "worker" : "service-worker",
+      kind: input.value.kind,
       // One spelling can name different files as a URL and as a filename.
       identity: artifactLocalIdentity(
         input.file.sha256,
@@ -301,7 +307,10 @@ const addReference = (
           },
           evidence: staticInferenceEvidence({
             ...findingEvidenceSource(input),
-            operation: "discover-worker",
+            operation:
+              input.value.kind === "worklet"
+                ? "discover-worklet"
+                : "discover-worker",
             ...loaderEvidence,
           }),
         },
@@ -728,8 +737,7 @@ const resolveReference = (
 ): ResolvedReference | null => {
   const specifier = reference.specifier;
   if (specifier === null) return null;
-  const isWorker =
-    reference.kind === "worker" || reference.kind === "service-worker";
+  const isScriptUrl = isScriptUrlReference(reference.kind);
   const resolutionSourcePath =
     reference.kind === "require" && reference.resolution_base_path !== undefined
       ? posix.normalize(
@@ -740,7 +748,7 @@ const resolveReference = (
     ? specifier.slice(VITE_OUTPUT_DEPENDENCY_PREFIX.length)
     : undefined;
   const chunk =
-    isWorker || viteDependency !== undefined
+    isScriptUrl || viteDependency !== undefined
       ? null
       : resolveBundlerChunkReference(context, sourcePath, reference);
   if (chunk !== null) return chunk;
@@ -749,7 +757,7 @@ const resolveReference = (
   // specifier is an external package name even though the finding sits inside a
   // module range and carries that range's runtime.
   const module =
-    isWorker ||
+    isScriptUrl ||
     reference.module_runtime === undefined ||
     reference.loader === "commonjs-loader"
       ? undefined
@@ -769,11 +777,11 @@ const resolveReference = (
   }
   // Worker scripts are URLs relative to the script, not module specifiers. A
   // source-directory Node Worker filename runs as a Node entrypoint.
-  const anchored = isWorker && reference.path_base === "source-directory";
+  const anchored = isScriptUrl && reference.path_base === "source-directory";
   const resolution =
     viteDependency !== undefined
       ? resolveViteOutputDependency(context, sourcePath, viteDependency)
-      : isWorker
+      : isScriptUrl
         ? withSourceDirectoryAnchor(
             resolveArtifactPathByContext({
               declaredPath: specifier,
@@ -831,7 +839,7 @@ const resolveReference = (
   const node =
     path !== null
       ? context.fileNodes.get(path)
-      : file === undefined || isWorker
+      : file === undefined || isScriptUrl
         ? null
         : unresolvedReferenceNode(
             context,
