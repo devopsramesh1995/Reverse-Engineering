@@ -135,7 +135,9 @@ export const ENHANCED_TOOL_CONTRACTS = [
     ),
     "Resolve start and optional goal symbols or addresses, then trace direct callers or callees. Returns observed edges and a shortest path within the provider-observed graph. search_scope distinguishes the observed-graph result from whether discovery is established; a missing goal is unknown when relationship reads or discovery are incomplete. Unresolved indirect calls remain unknown. Select detail summary to retain complete Evidence and return counts and goal status; omitted detail returns a retained summary when max_depth and max_nodes are both absent, even with a goal. Explicit bounds keep complete delivery within the agent result budget; detail complete always returns the full result.",
     enhancedInputSchemas.trace_call_path.extend({
-      detail: analysisDetailSchema,
+      detail: analysisDetailSchema.describe(
+        "Omitted: a retained summary when neither max_depth nor max_nodes is supplied, even with a goal; with explicit bounds, complete Evidence within the agent result budget and a retained summary otherwise. complete: always inline. summary: retain the complete Evidence and return its inspect_analysis_view summary; page it through normalized_result.parent_evidence_id.",
+      ),
     }),
   ),
   enhanced(

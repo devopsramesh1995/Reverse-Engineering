@@ -19,6 +19,7 @@ import {
   closeArtifactScope,
 } from "../resources/index.js";
 import {
+  defaultSummaryRetentionError,
   deliverCliAnalysisEvidence,
   publishCliAnalysisEvidence,
 } from "./analysisEvidenceDelivery.js";
@@ -216,6 +217,15 @@ export const runDirectOnTarget =
     if (sessionTarget === undefined)
       throw new Error(`${operation} declares no session target`);
     const evidenceOutput = delivery?.evidenceOutput;
+    const defaultSummary =
+      delivery !== undefined &&
+      defaultsToRetainedSummary(operation, input, delivery.detail);
+    if (
+      defaultSummary &&
+      evidenceOutput === undefined &&
+      cliPublicationInvocation().retention === undefined
+    )
+      return projectAnalysisError(defaultSummaryRetentionError(operation));
     const result = await runDirectAnalysis(
       sessionTarget,
       operation as DirectAnalysisOperation,
@@ -254,11 +264,7 @@ export const runDirectOnTarget =
       signal,
       callerInputPath: sessionTarget,
       detail: delivery.detail,
-      defaultSummary: defaultsToRetainedSummary(
-        operation,
-        input,
-        delivery.detail,
-      ),
+      defaultSummary,
       evidenceOutput,
       rerunRecoversResult: delivery.rerunRecoversResult,
     });

@@ -101,7 +101,7 @@ const call = (
   arguments:
     tool === "get_call_graph"
       ? { address: "0x1", direction }
-      : { start: "0x1", goal, direction },
+      : { start: "0x1", goal, direction, detail: "complete" },
 });
 
 describe.each(directions)("%s relationship reads", (direction, operation) => {

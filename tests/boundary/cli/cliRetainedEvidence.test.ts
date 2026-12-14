@@ -1206,7 +1206,7 @@ it("preserves a surviving cache receipt and removal diagnostic for a normal defa
   await writeFile(target, Buffer.alloc(64));
   const inspected = await createByteEntropyService().inspect({
     path: target,
-    block_size: 32,
+    block_size: 256,
   });
   if (!inspected.ok) throw inspected.error;
   const retain = cliRetention.retainCliEvidence;
@@ -1249,4 +1249,37 @@ it("preserves a surviving cache receipt and removal diagnostic for a normal defa
       (record) => record.evidence_id === inspected.value.evidence_id,
     ),
   ).toBe(true);
+});
+
+it("budgets completed partial facts after a default-summary cache refusal without retrying retention", async () => {
+  const root = await createTestTempDirectory("rea-normal-summary-refusal-");
+  const target = join(root, "bytes");
+  await writeFile(target, randomBytes(1024 * 1024));
+  const inspected = await createByteEntropyService().inspect({
+    path: target,
+    block_size: 256,
+  });
+  if (!inspected.ok) throw inspected.error;
+  const retain = vi.spyOn(cliRetention, "retainCliEvidence");
+  onTestFinished(() => retain.mockRestore());
+  const output = await withCliEvidencePublication(
+    () =>
+      publishCliAnalysisEvidence(inspected, {
+        operation: "inspect_byte_entropy",
+        signal: new AbortController().signal,
+        detail: undefined,
+        defaultSummary: true,
+        evidenceOutput: undefined,
+      }),
+    { retention: { directory: join(root, "cache"), capBytes: 1 } },
+  );
+  expect(output).toMatchObject({
+    code: "capability_unavailable",
+    details: {
+      partial_observation: { operation: "inspect_analysis_view" },
+      partial_observation_delivery: { retained: "not-retained" },
+    },
+  });
+  expect(JSON.stringify(output)).toContain("--detail complete");
+  expect(retain).not.toHaveBeenCalled();
 });

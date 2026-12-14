@@ -678,16 +678,17 @@ describe("rea trace-call-path CLI workflow", () => {
     expect(reply.output).not.toHaveProperty("summary");
   });
 
-  it("reports unavailable retention with complete partial facts and a usable recovery", async () => {
+  it("refuses unavailable retention before opening the target and gives a usable recovery", async () => {
     const fixture = await createCallPathCli({});
     const reply = await fixture.run(["0x1000", "--no-retain"], true);
     expect(reply.exitCode).not.toBe(0);
     expect(reply.output).toMatchObject({
       code: "capability_unavailable",
-      details: { partial_observation: { operation: "trace_call_path" } },
     });
     expect(JSON.stringify(reply.output)).toContain("--detail complete");
     expect(reply.output).not.toHaveProperty("summary");
+    expect(reply.output).not.toHaveProperty("details.partial_observation");
+    expect(fixture.reads).toEqual([]);
     const complete = await fixture.run(
       ["0x1000", "--no-retain", "--detail", "complete"],
       true,

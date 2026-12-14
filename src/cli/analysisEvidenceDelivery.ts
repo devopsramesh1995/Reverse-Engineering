@@ -268,6 +268,21 @@ export const publishCliAnalysisEvidence = async (
     : answer;
 };
 
+/** One recovery contract for default summaries that cannot retain their parent. */
+export const defaultSummaryRetentionError = (
+  operation: string,
+  reason = "The retained-Evidence cache is disabled.",
+): AnalysisError =>
+  new AnalysisCapabilityUnavailableError(
+    ANALYSIS_VIEW_PROVIDER.id,
+    operation,
+    reason,
+    {
+      userMessage:
+        "The summary needs retained Evidence. Select --detail complete, enable retention, or provide --evidence_output.",
+    },
+  );
+
 /** Retain an operation's normal summary without claiming its result exceeded a budget. */
 const deliverDefaultSummary = async (
   complete: Evidence,
@@ -292,16 +307,20 @@ const deliverDefaultSummary = async (
     };
   if (retained?.ok === false && retained.error.reportError !== undefined)
     return projectFailure(retained.error.reportError);
-  return projectFailure(
-    new AnalysisCapabilityUnavailableError(
-      ANALYSIS_VIEW_PROVIDER.id,
+  const reason =
+    retained?.error.reason ?? "The retained-Evidence cache is disabled.";
+  const failure = projectFailure(
+    defaultSummaryRetentionError(
       input.operation,
-      retained?.error.reason ?? "The retained-Evidence cache is disabled.",
-      {
-        userMessage:
-          "The summary needs retained Evidence. Select --detail complete, enable retention, or provide --evidence_output.",
-      },
+      reason,
     ).retainPartialObservation(complete),
+  );
+  // A late cache failure may follow an expensive completed observation. Apply
+  // the existing partial-result budget without retrying the failed cache write.
+  return budgetFailurePartialEvidence(
+    failure,
+    { ...input, detail: undefined },
+    { reason },
   );
 };
 
@@ -667,6 +686,13 @@ const failurePartialEvidence = (
 const budgetFailurePartialEvidence = async (
   failure: JsonValue,
   input: CliEvidencePublication,
+  failedRetention?: {
+    readonly reason: string;
+    readonly reportError?: AnalysisError;
+    readonly committed?: boolean;
+    readonly committedPath?: string;
+    readonly recordSha256?: string;
+  },
 ): Promise<JsonValue> => {
   const found = failurePartialEvidence(failure);
   if (found === undefined) return failure;
@@ -686,14 +712,16 @@ const budgetFailurePartialEvidence = async (
   // Cancellation keeps its no-publication contract: budget the reply without
   // writing to or renewing the retained-Evidence cache.
   const retained =
-    input.signal.aborted || found.failure.code === "cancelled"
-      ? undefined
-      : await retainSummaryEvidence(
-          found.partial,
-          input,
-          overBudget({ kind: "not-retained" }).complete_bytes,
-          summary,
-        );
+    failedRetention !== undefined
+      ? err(failedRetention)
+      : input.signal.aborted || found.failure.code === "cancelled"
+        ? undefined
+        : await retainSummaryEvidence(
+            found.partial,
+            input,
+            overBudget({ kind: "not-retained" }).complete_bytes,
+            summary,
+          );
   // Either the cache file committed before a later failure, or staging
   // cleanup stayed incomplete before commit: preserve the original analysis
   // failure and report the committed receipt or remaining cleanup owner.
