@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { buildPspPbpFixture } from "./pspPbp.fixture.js";
 import { tarHeader } from "../../tests/fixtures/tar.js";
 
 import { im4p } from "./apple/image4.fixture.js";
@@ -771,4 +772,17 @@ it("recognizes an MCUboot 0x96f3b83d image prefix", () => {
   expect(recognize(buildMcubootImage())).toMatchObject(
     recognizedFormat("mcuboot"),
   );
+});
+
+it("recognizes a Sony PSP PBP container and refuses a truncated header", () => {
+  const pbp = buildPspPbpFixture();
+  expect(recognize(pbp)).toMatchObject({
+    state: "recognized",
+    format: "psp-pbp",
+  });
+  expect(recognize(pbp.subarray(0, 20))).toMatchObject({
+    state: "refused",
+    format: "psp-pbp",
+    reason: expect.stringContaining("needs 40 bytes"),
+  });
 });
