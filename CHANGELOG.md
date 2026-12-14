@@ -50,6 +50,8 @@
 
 ### Fixes
 
+- Ignore non-string workflow timestamps before selecting recent CI runs. [#19448](https://github.com/morluto/rea/pull/19448). Thanks @ShuaixinHuang01.
+
 - Derive Windows shortcut target extensions with the recorded path's Win32 or verbatim namespace, preserving opaque ANSI path evidence and uncertainty for ambiguous drive/URI spellings. [#10280](https://github.com/morluto/rea/pull/10280). Thanks @XiaoBinGan.
 
 - Preserve partial JavaScript route results by aggregating omitted semantic occurrences before worker transfer and application fitting. [#19504](https://github.com/morluto/rea/pull/19504).
