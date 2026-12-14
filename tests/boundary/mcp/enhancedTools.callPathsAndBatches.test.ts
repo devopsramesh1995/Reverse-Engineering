@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { withCanonicalOutputSchema } from "../../fixtures/canonicalOutputSchema.js";
 import { toolContract } from "../../../src/contracts/toolContracts.js";
 import { evidenceRecordSelectionSchema } from "../../../src/domain/evidenceRecordSummary.js";
@@ -1290,11 +1291,11 @@ it("withholds an oversized default summary while retaining the complete MCP pare
     4096,
   );
   expect(error.code).toBe("resource_constraint");
-  const delivery = (
-    error.details?.reported_limits as {
-      agent_budget: { evidence_id: string; note: string };
-    }
-  ).agent_budget;
+  const { agent_budget: delivery } = z
+    .object({
+      agent_budget: z.object({ evidence_id: z.string(), note: z.string() }),
+    })
+    .parse(error.details?.reported_limits);
   expect(delivery.note).toContain("selected summary response");
   const reply = await client.callTool({
     name: "get_evidence_bundle",
