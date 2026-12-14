@@ -66,6 +66,7 @@ export const RETAINED_VIEW_OPERATIONS = {
   read_bytes: ANALYSIS_AGENT_BUDGET,
   inspect_native_instruction: ANALYSIS_CONTRACT_DETAIL,
   trace_feature: ANALYSIS_AGENT_BUDGET,
+  trace_call_path: ANALYSIS_AGENT_BUDGET,
   procedure_references: ANALYSIS_AGENT_BUDGET,
   trace_native_values: CONTRACT_DETAIL,
   inspect_erlang_beam: AGENT_BUDGET,

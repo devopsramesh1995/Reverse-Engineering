@@ -1,3 +1,6 @@
+import { withCanonicalOutputSchema } from "../../fixtures/canonicalOutputSchema.js";
+import { toolContract } from "../../../src/contracts/toolContracts.js";
+import { evidenceRecordSelectionSchema } from "../../../src/domain/evidenceRecordSummary.js";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
@@ -14,9 +17,12 @@ import {
   AnalysisOutputError,
 } from "../../../src/domain/analysisErrorCore.js";
 import { createAnalysisProfile } from "../../../src/domain/analysisProfile.js";
-import { AGENT_RESULT_BUDGET_ENVIRONMENT } from "../../../src/domain/agentResultBudget.js";
+import {
+  AGENT_RESULT_BUDGET_ENVIRONMENT,
+  agentBudgetSummaryResultOf,
+} from "../../../src/domain/agentResultBudget.js";
 import { MINIMUM_AGENT_RESULT_BUDGET_BYTES } from "../../../src/domain/analysisResourceLimits.js";
-import { parseEvidence } from "../../../src/domain/evidence.js";
+import { parseEvidence, evidenceSchema } from "../../../src/domain/evidence.js";
 import { batchDecompileResultSchema } from "../../../src/domain/native/batchDecompile.js";
 import { ENHANCED_TOOL_CONTRACTS } from "../../../src/contracts/enhancedToolContracts.js";
 import type { RelationshipCoverage } from "../../../src/domain/relationshipCoverage.js";
@@ -26,7 +32,6 @@ import {
   MAX_ENHANCED_RECORDS,
 } from "../../../src/contracts/enhancedInputs.js";
 import { createServer } from "../../../src/server/createServer.js";
-import { AGENT_BUDGET_DELIVERY_META } from "../../../src/server/ToolResultDelivery.js";
 
 import { createTestBinarySession } from "../../fixtures/binarySession.js";
 import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
@@ -530,12 +535,9 @@ describe("trace_call_path MCP agent result budget", () => {
     expect(summarized.isError, JSON.stringify(summarized.content)).not.toBe(
       true,
     );
-    const delivery = summarized._meta?.[AGENT_BUDGET_DELIVERY_META] as {
-      readonly budget_bytes: number;
-      readonly complete_bytes: number;
-      readonly evidence_id: string;
-      readonly retained: string;
-    };
+    const { summary, delivery } = agentBudgetSummaryResultOf(
+      evidenceSchema,
+    ).parse(summarized.structuredContent);
     expect(delivery).toMatchObject({
       budget_bytes: MINIMUM_AGENT_RESULT_BUDGET_BYTES,
       retained: "session",
@@ -543,7 +545,7 @@ describe("trace_call_path MCP agent result budget", () => {
     expect(delivery.complete_bytes).toBeGreaterThan(
       MINIMUM_AGENT_RESULT_BUDGET_BYTES,
     );
-    expect(summarized.structuredContent).toMatchObject({
+    expect(parseEvidence(summary)).toMatchObject({
       operation: "inspect_analysis_view",
       normalized_result: {
         kind: "summary",
@@ -564,15 +566,45 @@ describe("trace_call_path MCP agent result budget", () => {
         },
       },
     });
-    expect(session.evidenceById(delivery.evidence_id)).toMatchObject({
-      operation: "trace_call_path",
-      normalized_result: {
-        start: "0x1000",
-        nodes: expect.arrayContaining([
-          expect.objectContaining({ address: "0x1000" }),
-          expect.objectContaining({ address: leafAddresses.at(-1) }),
-        ]),
+    const definition = (await client.listTools()).tools.find(
+      (tool) => tool.name === "get_evidence_bundle",
+    );
+    if (definition === undefined)
+      throw new Error("Expected get_evidence_bundle");
+    const reply = await client.callTool(
+      {
+        name: "get_evidence_bundle",
+        arguments: {
+          detail: "records",
+          filters: { evidence_id: delivery.evidence_id },
+          limit: 1,
+        },
       },
+      { toolDefinition: withCanonicalOutputSchema(definition) },
+    );
+    expect(reply.isError, JSON.stringify(reply)).not.toBe(true);
+    const output = toolContract("get_evidence_bundle").outputSchema.parse(
+      reply.structuredContent,
+    );
+    const selection = evidenceRecordSelectionSchema.parse(output.result);
+    expect(selection.matching_records).toBe(1);
+    expect(selection.records).toHaveLength(1);
+    expect(selection.next_offset).toBeNull();
+    expect(selection.missing_evidence_links).toEqual([]);
+    const retained = selection.records[0]!;
+    expect(retained.evidence_id).toBe(delivery.evidence_id);
+    expect(retained.operation).toBe("trace_call_path");
+    expect(retained.normalized_result).toMatchObject({
+      start: "0x1000",
+      nodes: [
+        { address: "0x1000", depth: 0 },
+        ...leafAddresses.map((address) => ({ address, depth: 1 })),
+      ],
+      edges: leafAddresses.map((target_address) => ({
+        source_address: "0x1000",
+        target_address,
+        discovery_depth: 1,
+      })),
     });
 
     const complete = await client.callTool({
@@ -580,7 +612,6 @@ describe("trace_call_path MCP agent result budget", () => {
       arguments: { start: "0x1000", max_nodes: 64, detail: "complete" },
     });
     expect(complete.isError, JSON.stringify(complete.content)).not.toBe(true);
-    expect(complete._meta?.[AGENT_BUDGET_DELIVERY_META]).toBeUndefined();
     expect(complete.structuredContent).toMatchObject({
       operation: "trace_call_path",
       normalized_result: {
