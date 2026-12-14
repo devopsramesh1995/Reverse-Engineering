@@ -50,8 +50,8 @@
 
 ### Fixes
 
+- Preserve Muse Code configuration peers while removing owned registrations, validate the supported settings version, and normalize inferred or legacy stdio selectors. [#13223](https://github.com/morluto/rea/pull/13223). Thanks @XiaoBinGan. Report an owned registration with missing root version metadata as stale until setup repairs it.
 - Derive Windows shortcut target extensions with the recorded path's Win32 or verbatim namespace, preserving opaque ANSI path evidence and uncertainty for ambiguous drive/URI spellings. [#10280](https://github.com/morluto/rea/pull/10280). Thanks @XiaoBinGan.
-
 - Preserve partial JavaScript route results by aggregating omitted semantic occurrences before worker transfer and application fitting. [#19504](https://github.com/morluto/rea/pull/19504).
 
 - Release idle artifact member streams when another abort listener stops event propagation. [#19482](https://github.com/morluto/rea/pull/19482). Thanks @ShuaixinHuang.
