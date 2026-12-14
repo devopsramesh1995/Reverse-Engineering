@@ -1,3 +1,5 @@
+import { AnalysisCapabilityUnavailableError } from "../domain/analysisErrorCore.js";
+import { ANALYSIS_VIEW_PROVIDER } from "../domain/investigationProviders.js";
 import {
   explicitValuesOccurIn,
   redactExplicitText,
@@ -61,6 +63,8 @@ interface CliEvidencePublication {
   readonly signal: AbortSignal;
   /** Undefined leaves delivery to the agent result budget. */
   readonly detail: CliDeliveryDetail;
+  /** Operation-selected default; the caller's explicit detail remains unchanged. */
+  readonly defaultSummary?: boolean;
   readonly evidenceOutput: string | undefined;
   /** Exact one-shot CLI target spelling, when this invocation selects a file. */
   readonly callerInputPath?: string;
@@ -213,7 +217,15 @@ export const publishCliAnalysisEvidence = async (
     inputError.retainPartialObservation(complete);
     return projectFailure(inputError);
   }
-  const overBudget = budgetDelivery(complete, input);
+  const defaultSummary = input.defaultSummary === true && detail === undefined;
+  const selectedInput = defaultSummary
+    ? { ...closureInput, detail: "summary" as const }
+    : closureInput;
+  if (defaultSummary && evidenceOutput === undefined)
+    return deliverDefaultSummary(complete, selectedInput, projectFailure);
+  const overBudget = defaultSummary
+    ? undefined
+    : budgetDelivery(complete, input);
   if (evidenceOutput === undefined)
     return overBudget === undefined
       ? complete
@@ -227,7 +239,7 @@ export const publishCliAnalysisEvidence = async (
   const published = await publishDeliveredEvidence(
     complete,
     evidenceOutput,
-    closureInput,
+    selectedInput,
     overBudget !== undefined,
   );
   if (!published.ok) {
@@ -256,6 +268,43 @@ export const publishCliAnalysisEvidence = async (
     : answer;
 };
 
+/** Retain an operation's normal summary without claiming its result exceeded a budget. */
+const deliverDefaultSummary = async (
+  complete: Evidence,
+  input: CliEvidencePublication,
+  projectFailure: (error: AnalysisError) => JsonValue,
+): Promise<JsonValue> => {
+  const prepared = await prepareDeliveredEvidence(complete, input);
+  if (!prepared.ok) return projectFailure(prepared.error.error);
+  const retained = await retainSummaryEvidence(
+    complete,
+    input,
+    jsonValueByteLength(complete),
+    prepared.value.delivered,
+  );
+  if (retained?.ok === true)
+    return {
+      summary: prepared.value.delivered,
+      evidence_bundle: retained.value.receipt,
+      ...(retained.value.retentionFailure === undefined
+        ? {}
+        : { retention_failure: retained.value.retentionFailure }),
+    };
+  if (retained?.ok === false && retained.error.reportError !== undefined)
+    return projectFailure(retained.error.reportError);
+  return projectFailure(
+    new AnalysisCapabilityUnavailableError(
+      ANALYSIS_VIEW_PROVIDER.id,
+      input.operation,
+      retained?.error.reason ?? "The retained-Evidence cache is disabled.",
+      {
+        userMessage:
+          "The summary needs retained Evidence. Select --detail complete, enable retention, or provide --evidence_output.",
+      },
+    ).retainPartialObservation(complete),
+  );
+};
+
 /**
  * An over-budget result without --evidence_output: its summary, with the
  * complete Evidence kept in the private cache when that is on, and the
@@ -271,7 +320,7 @@ const deliverRetainedSummary = async (
 ): Promise<JsonValue> => {
   const summary = await overBudgetSummary(complete);
   if (summary === undefined) return complete;
-  const retained = await retainOverBudgetEvidence(
+  const retained = await retainSummaryEvidence(
     complete,
     input,
     overBudget({ kind: "not-retained" }).complete_bytes,
@@ -359,13 +408,13 @@ const notRetainedDelivery = (
   );
 
 /**
- * Keep an over-budget result this invocation was not told to save in the
+ * Keep a summarized result this invocation was not told to save in the
  * private retained-Evidence cache, so it pages without a rerun. Undefined
  * when retention is off (--no-retain, or the setting is 0); a failure says
  * why, and the result falls back to the rerun arguments unless the writer
  * committed or left incomplete staging cleanup.
  */
-const retainOverBudgetEvidence = async (
+const retainSummaryEvidence = async (
   complete: Evidence,
   input: CliEvidencePublication,
   completeBytes: number,
@@ -639,7 +688,7 @@ const budgetFailurePartialEvidence = async (
   const retained =
     input.signal.aborted || found.failure.code === "cancelled"
       ? undefined
-      : await retainOverBudgetEvidence(
+      : await retainSummaryEvidence(
           found.partial,
           input,
           overBudget({ kind: "not-retained" }).complete_bytes,
@@ -759,7 +808,7 @@ const retainOverBudgetFailure = async (
           details: { ...failure.details, partial_observation: completePartial },
         };
   const evidence = failureEvidence("cli", input.operation, retainedFailure);
-  const retained = await retainOverBudgetEvidence(
+  const retained = await retainSummaryEvidence(
     evidence,
     input,
     jsonValueByteLength(evidence),

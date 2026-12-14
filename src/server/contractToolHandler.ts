@@ -1,3 +1,4 @@
+import { defaultsToRetainedSummary } from "../domain/analysisView/retainedViewOperations.js";
 import type {
   CallToolResult,
   ServerContext,
@@ -531,10 +532,16 @@ export const createAnalysisToolHandler =
     rawInput: unknown,
     context: ServerContext,
   ): Promise<CallToolResult> => {
-    const { detail, input } =
+    const selected =
       options.detail === "delivery"
         ? deliveryDetail(rawInput)
         : { detail: undefined, input: rawInput };
+    const { input } = selected;
+    const detail =
+      options.detail === "delivery" &&
+      defaultsToRetainedSummary(contract.name, input, selected.detail)
+        ? "summary"
+        : selected.detail;
     if (detail === "summary") {
       const ready = requireAnalysisViewRetention(contract.name, retention);
       if (!ready.ok) return server.delivery.toCallToolResult(ready, contract);

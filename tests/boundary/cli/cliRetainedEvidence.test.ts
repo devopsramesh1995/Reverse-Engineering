@@ -1,3 +1,4 @@
+import * as cliRetention from "../../../src/cli/cliEvidenceRetention.js";
 import { createHash, randomBytes } from "node:crypto";
 import {
   chmod,
@@ -1197,4 +1198,55 @@ it("delivers an unretained over-budget extraction complete, since a rerun cannot
     "inspect_analysis_view",
   );
   expect(retained.delivery).toMatchObject({ retained: "cache-file" });
+});
+
+it("preserves a surviving cache receipt and removal diagnostic for a normal default summary", async () => {
+  const root = await createTestTempDirectory("rea-normal-summary-retention-");
+  const target = join(root, "bytes");
+  await writeFile(target, Buffer.alloc(64));
+  const inspected = await createByteEntropyService().inspect({
+    path: target,
+    block_size: 32,
+  });
+  if (!inspected.ok) throw inspected.error;
+  const retain = cliRetention.retainCliEvidence;
+  const mock = vi
+    .spyOn(cliRetention, "retainCliEvidence")
+    .mockImplementationOnce(async (input) => {
+      const saved = await retain(input);
+      if (!saved.ok) throw new Error("Expected a real saved bundle");
+      return err({
+        reason: "The oversized bundle could not be removed.",
+        fileRemains: true,
+        remainingFile: saved.value,
+      });
+    });
+  onTestFinished(() => mock.mockRestore());
+  const output = await withCliEvidencePublication(
+    () =>
+      publishCliAnalysisEvidence(inspected, {
+        operation: "inspect_byte_entropy",
+        signal: new AbortController().signal,
+        detail: undefined,
+        defaultSummary: true,
+        evidenceOutput: undefined,
+      }),
+    { retention: { directory: join(root, "cache"), capBytes: 1024 * 1024 } },
+  );
+  expect(output).toMatchObject({
+    summary: { operation: "inspect_analysis_view" },
+    evidence_bundle: { path: expect.any(String) },
+    retention_failure: "The oversized bundle could not be removed.",
+  });
+  expect(output).not.toHaveProperty("delivery");
+  const savedPath = (output as { evidence_bundle: { path: string } })
+    .evidence_bundle.path;
+  const saved = parseEvidenceBundle(
+    JSON.parse(await readFile(savedPath, "utf8")),
+  );
+  expect(
+    saved.records.some(
+      (record) => record.evidence_id === inspected.value.evidence_id,
+    ),
+  ).toBe(true);
 });

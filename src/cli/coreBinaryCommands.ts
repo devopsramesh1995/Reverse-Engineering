@@ -187,6 +187,10 @@ const registerContractBinaryCommands = (
         },
       },
       fields: {
+        detail: {
+          description:
+            "Omit for a retained summary when --max-depth and --max-nodes are absent, even with a goal; explicit bounds use the agent result budget. complete always returns full Evidence; explicit summary requires --evidence_output.",
+        },
         start: {
           description: `Starting procedure symbol or address. ${startSelectorGuidance}`,
         },

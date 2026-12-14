@@ -26,7 +26,7 @@ import { createFixtureProviderIdentity } from "../../fixtures/analysisExecution.
 import { createTestBinarySession } from "../../fixtures/binarySession.js";
 import { minimalMachoImage } from "../../fixtures/nativeHeaders.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
-import { createCommandCli } from "../../support/cli/commandCli.js";
+import { createCliShell } from "../../../src/cli/cliShell.js";
 import { serveInProcessCli } from "../../support/cli/serveInProcessCli.js";
 
 const providerIdentity = createFixtureProviderIdentity();
@@ -158,7 +158,15 @@ const createCallPathCli = async (options: CallPathFixtureOptions) => {
     createNativeBinarySession: createSession,
     createManagedBinarySession: createSession,
   };
-  const cli = createCommandCli();
+  const cli = createCliShell({
+    selectedEnvironment: {
+      HOME: directory,
+      USERPROFILE: directory,
+      XDG_CACHE_HOME: directory,
+      NO_UPDATE_NOTIFIER: "1",
+    },
+    registrations: [],
+  });
   registerCoreBinaryCommands(
     cli,
     pino({ enabled: false }),
@@ -170,11 +178,15 @@ const createCallPathCli = async (options: CallPathFixtureOptions) => {
     directory,
     targetPath,
     reads,
-    run: async (args: readonly string[]) => {
+    // Existing graph-semantic cases explicitly request their complete records.
+    run: async (args: readonly string[], defaultDelivery = false) => {
       const served = await serveInProcessCli(cli, [
         "trace-call-path",
         targetPath,
         ...args,
+        ...(!defaultDelivery && !args.includes("--detail")
+          ? ["--detail", "complete"]
+          : []),
         "--json",
       ]);
       return {
@@ -608,5 +620,78 @@ describe("rea trace-call-path CLI workflow", () => {
       "0x2000",
       "0x3000",
     ]);
+  });
+  it.each([{ goal: [] }, { goal: ["_goal"] }])(
+    "defaults small unbounded graphs to retained summaries with goal %j",
+    async ({ goal }) => {
+      const fixture = await createCallPathCli({
+        symbols: { _start: "0x1000", _goal: "0x3000" },
+        callees: {
+          "0x1000": { related: ["0x2000"], coverage: COMPLETE_COVERAGE },
+          "0x2000": { related: ["0x3000"], coverage: COMPLETE_COVERAGE },
+        },
+      });
+      const reply = await fixture.run(["_start", ...goal], true);
+      expect(reply.exitCode, JSON.stringify(reply.output)).toBe(0);
+      expect(reply.output).not.toHaveProperty("delivery");
+      const result = z
+        .object({
+          summary: z.object({
+            normalized_result: z.object({
+              parent_operation: z.literal("trace_call_path"),
+              summary: z.object({ nodes: z.literal(3), edges: z.literal(2) }),
+            }),
+          }),
+          evidence_bundle: z.object({ path: z.string() }),
+        })
+        .parse(reply.output);
+      const bundle = JSON.parse(
+        await readFile(result.evidence_bundle.path, "utf8"),
+      ) as { records: unknown[] };
+      const parent = bundle.records
+        .map(parseEvidence)
+        .find((evidence) => evidence.operation === "trace_call_path");
+      expect(parent?.normalized_result).toMatchObject({
+        nodes: [
+          { address: "0x1000" },
+          { address: "0x2000" },
+          { address: "0x3000" },
+        ],
+        edges: [
+          { source_address: "0x1000", target_address: "0x2000" },
+          { source_address: "0x2000", target_address: "0x3000" },
+        ],
+        traversal_path: goal.length ? ["0x1000", "0x2000", "0x3000"] : [],
+      });
+    },
+  );
+
+  it.each([
+    ["--max-depth", "0"],
+    ["--max-nodes", "1"],
+    ["--detail", "complete"],
+  ])("keeps explicit controls %j complete", async (...args) => {
+    const fixture = await createCallPathCli({});
+    const reply = await fixture.run(["0x1000", ...args], true);
+    expect(reply.exitCode, JSON.stringify(reply.output)).toBe(0);
+    expect(reply.output).toMatchObject({ operation: "trace_call_path" });
+    expect(reply.output).not.toHaveProperty("summary");
+  });
+
+  it("reports unavailable retention with complete partial facts and a usable recovery", async () => {
+    const fixture = await createCallPathCli({});
+    const reply = await fixture.run(["0x1000", "--no-retain"], true);
+    expect(reply.exitCode).not.toBe(0);
+    expect(reply.output).toMatchObject({
+      code: "capability_unavailable",
+      details: { partial_observation: { operation: "trace_call_path" } },
+    });
+    expect(JSON.stringify(reply.output)).toContain("--detail complete");
+    expect(reply.output).not.toHaveProperty("summary");
+    const complete = await fixture.run(
+      ["0x1000", "--no-retain", "--detail", "complete"],
+      true,
+    );
+    expect(complete.exitCode).toBe(0);
   });
 });

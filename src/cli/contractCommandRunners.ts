@@ -1,3 +1,4 @@
+import { defaultsToRetainedSummary } from "../domain/analysisView/retainedViewOperations.js";
 import { cliPublicationInvocation } from "./cliEvidencePublication.js";
 import type { Logger } from "pino";
 
@@ -253,6 +254,11 @@ export const runDirectOnTarget =
       signal,
       callerInputPath: sessionTarget,
       detail: delivery.detail,
+      defaultSummary: defaultsToRetainedSummary(
+        operation,
+        input,
+        delivery.detail,
+      ),
       evidenceOutput,
       rerunRecoversResult: delivery.rerunRecoversResult,
     });
